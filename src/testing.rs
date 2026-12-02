@@ -8,22 +8,29 @@ pub fn create() -> Application {
 
 pub fn configure() -> ApplicationBuilder {
     crate::configure()
-        .for_testing(env!("CARGO_MANIFEST_DIR"))
+        // `cargo test` runs from the package root, so "." finds `.env` and `resources/views`...
+        .for_testing(".")
         .with_envs([
             ("APP_ENV", "testing"),
             ("APP_DEBUG", "true"),
-            ("BCRYPT_ROUNDS", "4"),
-            ("BROADCAST_CONNECTION", "discard"),
             ("CACHE_STORE", "memory"),
-            ("FEATURE_STORE", "memory"),
-            ("INERTIA_SSR", "false"),
-            ("MAIL_MAILER", "log"),
             ("OTEL_SDK_DISABLED", "true"),
             ("QUEUE_CONNECTION", "sync"),
-            ("SEARCH_ENGINE", "database"),
             ("SESSION_DRIVER", "memory"),
-            ("SMS_SENDER", "log"),
-            ("WORKFLOW_STORE", "memory"),
         ])
+        .with_env("DATABASE_URL", database_url())
         .refresh_database()
+}
+
+/// sqlx 0.9 panics turning a SQLite path with a drive letter or backslashes into a URL, which
+/// `refresh_database` does on boot. A drive-less, forward-slash absolute path sidesteps it on
+/// Windows (it resolves against the current drive, which `cargo test` keeps on the package's)...
+fn database_url() -> String {
+    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/storage/app/testing.sqlite").replace('\\', "/");
+    let path = match path.split_once(':') {
+        Some((drive, rest)) if drive.len() == 1 => rest.to_owned(),
+        _ => path,
+    };
+
+    format!("sqlite://{path}?mode=rwc")
 }

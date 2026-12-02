@@ -1,8 +1,2 @@
-mod inspire;
-
-use laravel::schedule::{self, Schedule};
-
-#[schedule::tasks]
-fn schedule(schedule: &mut Schedule) {
-    schedule.command("inspire").hourly();
-}
+mod copy_top_images;
+mod import_php_database;
