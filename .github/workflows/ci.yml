@@ -55,8 +55,12 @@ jobs:
             - name: Install dependencies
               run: npm ci
 
+            # laravel-vite-plugin refuses to start under CI=true (it guards against running the dev
+            # server in CI), which otherwise stops Vitest before it collects any tests...
             - name: Test
               run: npm test
+              env:
+                  LARAVEL_BYPASS_ENV_CHECK: 1
 
             - name: Build assets
               run: npm run build
