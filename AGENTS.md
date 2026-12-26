@@ -1,7 +1,10 @@
-# image-sorter (Laravel for Rust)
+# image-sorter
 
 A personal app for ranking images by repeatedly asking "which of these two is better".
-Built with Laravel for Rust (`laravel-rust` 0.6.x, beta) and a Vue 3 frontend.
+There are two versions: the **native app** in `native/` (egui, Windows) is the main one, and the
+original **web version** is the rest of this repository, built with Laravel for Rust
+(`laravel-rust` 0.6.x, beta) and a Vue 3 frontend. Except for "Native app", everything below
+describes the web version; the ranking and import rules are the same in both.
 
 You register one or more **folders** by absolute filesystem path, anywhere on disk. Every
 comparison, vote, and ranking is scoped per folder. Single-user, no auth: a local tool (see
@@ -205,23 +208,33 @@ define at all) before dispatching the `f`/`F` keydown, and `delete` it again
 afterward since it's a real property on a shared jsdom node that would otherwise leak
 into later tests.
 
-## Native prototype (`native/`)
+## Native app (`native/`)
 
-An experimental desktop version built with egui, as its own Cargo workspace: run cargo from inside
-`native/`. The web app doesn't depend on it, and neither CI nor the root `cargo test` covers it.
+A desktop app built with egui, as its own Cargo workspace: run cargo from inside `native/`. CI tests
+it on Windows; the root `cargo test` doesn't cover it.
 
-- It compiles the web app's `src/ranking/` directly (`#[path]` in `main.rs`), so keep that module
-  free of Laravel types. `store.rs` repeats the `ImageFolder` rules on the same tables with
-  rusqlite; a change to those rules or a migration has to be made in both.
-- `native/install.ps1` builds it and installs it for the current user, or updates it when run again.
-- On first start it copies `storage/app/database.sqlite` to `%APPDATA%\Image Sorter\data\votes.sqlite`
-  and only uses the copy. Votes aren't synced between the two. `cargo run` uses the same file as the
-  installed app; give another database path as the first argument to leave it alone.
-- `app.rs` draws the windows and turns clicks and keys into `Action`s, which `App::act` applies.
-  `session.rs` is one open folder, `images.rs` loads images on threads, `view.rs` is zoom and pan.
-- `Session::possible_next_pairs` works out the pair that would follow each answer, so both are
-  loaded before the user votes.
-- Not built yet: rating goals, importing an order, and the two `images:*` commands.
+- **Shared code**: `main.rs` compiles the web version's `src/ranking/` and
+  `src/actions/image_matching.rs` directly (`#[path]`), so keep both free of Laravel types.
+  `store.rs` repeats the `ImageFolder` and import rules on the same tables with rusqlite; a change to
+  those rules, or a migration, has to be made in both. `goals` is its own table.
+- **Data**: `%APPDATA%\Image Sorter\data\votes.sqlite`, which starts as a copy of the web version's
+  `storage/app/database.sqlite` if there is one. Votes aren't synced between the two. `cargo run` uses
+  the same file as the installed app; give another database path as the first argument when testing.
+- **`native/install.ps1`** builds it and installs it for the current user, or updates it.
+- **Structure**: egui redraws everything from the current state each frame. `app.rs` draws the
+  windows and turns clicks and keys into `Action`s, which `App::act` applies; `dialogs.rs` does the
+  same for the dialogs, during which the voting keys are off. `session.rs` is one open folder,
+  `images.rs` loads images on threads, `view.rs` is the zoom and pan both images share.
+- **Preloading**: `Session::possible_next_pairs` works out the pair that would follow each answer, so
+  both are loaded before the user votes.
+- **Image sizes**: each image is kept with halved copies (`images::Decoded`), and the one nearest to
+  its size on screen is drawn, because graphics cards shrink large images badly.
+- **Monitors** (`monitors.rs`, pure): monitors are counted from the left, not by the system's numbers.
+  `Coverage::change_to` always leaves full screen before moving to another monitor, or Windows
+  forgets the window's normal size. The window size isn't persisted for the same reason.
+- **Testing**: `egui_kittest` runs the real interface without a window, and fails on characters that
+  egui's own font lacks, so avoid symbols and emoji in labels. It has no monitors: set
+  `app.monitors` to pretend.
 
 ## Known limitations (current, not bugs to "fix" reflexively)
 
