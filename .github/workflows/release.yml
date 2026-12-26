@@ -1,0 +1,59 @@
+# Publishes a download for each version. To release one: set the version in Cargo.toml, commit, then
+# push a tag with the same number, such as v1.0.0.
+name: Release
+
+on:
+  push:
+    tags: ['v*']
+  # Only builds the download, to try it out.
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  windows:
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: bash
+    steps:
+      - uses: actions/checkout@v7
+      - uses: dtolnay/rust-toolchain@stable
+
+      - name: Check that the tag matches the version
+        if: github.ref_type == 'tag'
+        run: test "$GITHUB_REF_NAME" = "v$(cargo metadata --no-deps --format-version 1 | jq -r '.packages[0].version')"
+
+      - run: cargo test --locked
+      - run: cargo build --release --locked
+
+      - name: Collect the licenses of everything built in
+        env:
+          GH_TOKEN: ${{ github.token }}
+          ABOUT: cargo-about-0.9.3-x86_64-pc-windows-msvc
+        run: |
+          gh release download 0.9.3 -R EmbarkStudios/cargo-about -p "$ABOUT.tar.gz" -D "$RUNNER_TEMP"
+          (cd "$RUNNER_TEMP" && tar xzf "$ABOUT.tar.gz")
+          "$RUNNER_TEMP/$ABOUT/cargo-about.exe" about generate --locked about.hbs -o third-party-licenses.html
+
+      - name: Pack
+        run: |
+          mkdir "Image Sorter"
+          cp target/release/image-sorter.exe "Image Sorter/Image Sorter.exe"
+          cp LICENSE.md third-party-licenses.html "Image Sorter/"
+          7z a Image-Sorter-Windows.zip "Image Sorter"
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: Image-Sorter-Windows
+          path: Image Sorter
+
+      - name: Publish
+        if: github.ref_type == 'tag'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release create "$GITHUB_REF_NAME" Image-Sorter-Windows.zip --title "Image Sorter ${GITHUB_REF_NAME#v}" --generate-notes

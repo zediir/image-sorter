@@ -1,4 +1,3 @@
-include = [{ path = "config.local.toml", optional = true }]
-
-[build]
-build-dir = "{cargo-cache-home}/build/laravel-rust"
+# Builds Microsoft's C runtime into the program, so it also runs where that isn't installed.
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

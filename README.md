@@ -8,29 +8,22 @@ winner with a click or a key press, and your answers become a full ranking from 
 It works out which pair to ask about next, so you never compare every image with every other
 one.
 
-![Two landscapes side by side, with the ranking so far in a list on the right](docs/screenshots/main.jpg)
+![Two landscapes side by side, with thumbnails of the ranking so far on the right](docs/screenshots/main.jpg)
 
-It's a native Windows app written in Rust. Your images are only read, never moved, changed, or
-uploaded. There's also a [web version](#web-version) that runs in your browser.
+It's a small Windows app written in Rust. Your images are only read, never moved, changed, or
+uploaded.
 
 ## Install
 
-You need [Rust](https://rustup.rs) 1.99 or newer. Download or clone this repository, open
-PowerShell in it, and run:
+Download `Image-Sorter-Windows.zip` from the
+[latest release](https://github.com/zediir/image-sorter/releases/latest), unpack it, and open
+**Image Sorter**. Windows may warn that it's from an unknown publisher, because the app isn't signed:
+choose **More info**, then **Run anyway**.
 
-```
-.\native\install.ps1
-```
+Add a folder, or drop one on the window, and start choosing. Your votes are saved as you go, in
+`%APPDATA%\Image Sorter`.
 
-This builds the app and adds **Image Sorter** to your Start menu. The first build takes a few
-minutes. Run it again to update after getting a newer version, or with `-Uninstall` to remove the
-app. Your votes are kept either way, in `%APPDATA%\Image Sorter`.
-
-If Windows says that running scripts is disabled, use
-`powershell -ExecutionPolicy Bypass -File native\install.ps1`.
-
-The app is only tested on Windows, but nothing in it should stop `cargo run --release` in `native/`
-from working on macOS or Linux.
+To build it yourself instead, see [Development](#development).
 
 ## Features
 
@@ -63,8 +56,9 @@ where.
 - **Rating order** is an Elo rating, like in chess. It ranks every image from the first vote on,
   and copes with the odd contradictory answer.
 
-Click a name in either one to browse the images in that order. Once everything is placed, **Keep
-refining ratings** offers the closest-rated pairs you haven't compared yet.
+Click a thumbnail in either one to browse the images in that order, and drag the edge of the ranking
+to fit more of them side by side. Once everything is placed, **Keep refining ratings** offers the
+closest-rated pairs you haven't compared yet.
 
 ### Reuse an order
 
@@ -104,54 +98,25 @@ Copy a folder's best images somewhere else, with their rank in front of the file
 
 JPEG, PNG, GIF, WebP, and BMP files directly inside the folder are included; subfolders aren't.
 
-## Web version
-
-The original version runs as a local web server, and has the same rankings, goals, importing, and
-two-monitor mode in the browser. It keeps its own votes, which the native app copies the first time
-it starts.
-
-![The web version, with two landscapes side by side](docs/screenshots/web.jpg)
-
-It also needs [Node.js](https://nodejs.org) 22.22 or newer:
-
-```
-cp .env.example .env
-npm install
-npm run build
-cargo run --release -- key:generate
-cargo run --release -- migrate
-cargo run --release
-```
-
-Open <http://127.0.0.1:8000> and paste the path of a folder.
-
-> [!WARNING]
-> There are no user accounts, and the web version can show images from any folder it can read. Run
-> it on your own computer, and don't expose it to a network.
-
-It has two commands as well. Copy a folder's best images, or apply one folder's order to another:
-
-```
-cargo run --release -- images:copy-top 50 "C:\Pictures\Landscapes" "C:\Pictures\Best"
-cargo run --release -- images:apply-order "C:\Pictures\Landscapes" "C:\Pictures\Wallpapers"
-```
-
 ## Development
 
-The native app is in `native/`, a separate Cargo project built with [egui](https://www.egui.rs).
-The web version is everything else: [Laravel for Rust](https://laravel.com/rust/docs), SQLite, Vue 3,
-and Tailwind CSS. Both use the same ranking code.
+You need [Rust](https://rustup.rs) 1.99 or newer. To build the app, add it to your Start menu, or
+update it after a change:
 
 ```
-cargo test      # in native/ for the native app, or here for the web version
-npm test        # the web version's frontend tests
-npm run dev     # the web version, reloading on changes
+.\install.ps1
 ```
 
-`cargo run` in `native/` opens the same votes as the installed app. Give it another database to
-leave those alone: `cargo run -- test.sqlite`.
+`.\install.ps1 -Uninstall` removes it again, but keeps your votes. If Windows says that running
+scripts is disabled, use `powershell -ExecutionPolicy Bypass -File install.ps1`.
 
-[AGENTS.md](AGENTS.md) explains how it all works inside.
+```
+cargo test
+cargo run -- test.sqlite    # with a database of its own, leaving your votes alone
+```
+
+The app is only tested on Windows, but it's built with [egui](https://www.egui.rs), so `cargo run`
+should work on macOS and Linux too. [AGENTS.md](AGENTS.md) explains how it works inside.
 
 ## License
 

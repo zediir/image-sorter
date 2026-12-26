@@ -1,0 +1,20 @@
+<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<title>Image Sorter: third-party licenses</title>
+<style>
+    body { max-width: 50rem; margin: 2rem auto; padding: 0 1rem; font-family: sans-serif; }
+    pre { white-space: pre-wrap; background: #f4f4f4; padding: 1rem; }
+</style>
+<h1>Third-party licenses</h1>
+<p>Image Sorter is built with these libraries.</p>
+{{#each licenses}}
+<h2>{{name}}</h2>
+<ul>
+    {{#each used_by}}
+    <li><a href="{{#if crate.repository}}{{crate.repository}}{{else}}https://crates.io/crates/{{crate.name}}{{/if}}">{{crate.name}} {{crate.version}}</a></li>
+    {{/each}}
+</ul>
+<pre>{{text}}</pre>
+{{/each}}
+</html>
