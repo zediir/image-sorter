@@ -4,7 +4,8 @@ use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde::Serialize;
 
 use crate::models::ImageFolder;
-use crate::ranking::{elo, strict};
+use crate::ranking::elo;
+use crate::ranking::transfer::{self, Knowledge};
 
 /// Everything the sort page needs, and the body of every vote/cancel response.
 #[derive(Clone, Debug, Serialize)]
@@ -39,7 +40,13 @@ pub async fn current(folder: &ImageFolder) -> laravel::Result<FolderState> {
     let ordered_files = folder.discovery_order(&files).await?;
     let votes = folder.votes().await?;
 
-    let strict = strict::sort(&ordered_files, &votes);
+    let imported_orders = folder.imported_orders().await?;
+
+    let strict = transfer::sort(Knowledge {
+        files: &ordered_files,
+        votes: &votes,
+        references: &imported_orders,
+    });
     let ratings = elo::ratings(&files, &votes);
     let elo_ranked = elo::rank(&ratings);
 

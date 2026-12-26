@@ -3,7 +3,8 @@ use std::path::Path;
 use laravel::console::{Console, command};
 
 use crate::models::ImageFolder;
-use crate::ranking::{elo, strict};
+use crate::ranking::elo;
+use crate::ranking::transfer::{self, Knowledge};
 
 /// Copy a sorted folder's top N images (by rating or strict order) into another directory.
 #[command("images:copy-top")]
@@ -57,7 +58,11 @@ pub async fn copy_top_images(
     let ranked = if order == "rating" {
         elo::rank(&elo::ratings(&files, &votes))
     } else {
-        let strict = strict::sort(&folder.discovery_order(&files).await?, &votes);
+        let strict = transfer::sort(Knowledge {
+            files: &folder.discovery_order(&files).await?,
+            votes: &votes,
+            references: &folder.imported_orders().await?,
+        });
 
         // Past the confirmed prefix, the strict order is only discovery order, not preference...
         if strict.pending.is_some() && count > strict.placed_count() {

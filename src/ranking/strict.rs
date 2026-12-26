@@ -37,27 +37,34 @@ impl StrictOrder {
 /// `files` must already be in processing order (see `ImageFolder::discovery_order`); this
 /// function deliberately does no sorting of its own.
 pub fn sort(files: &[String], votes: &[Vote]) -> StrictOrder {
-    let votes: HashMap<(&str, &str), bool> = votes
-        .iter()
-        .map(|vote| ((vote.filename1.as_str(), vote.filename2.as_str()), vote.is_greater))
-        .collect();
+    let votes = by_pair(votes);
 
-    let mut settled: Vec<&String> = Vec::new();
+    sort_by(files, |candidate, settled, mid| {
+        resolve(&votes, &files[candidate], &files[settled[mid]])
+    })
+}
+
+/// The insertion itself, with the answers supplied by `is_better(candidate, settled, mid)`: is the
+/// candidate better than `settled[mid]`? Files are identified by their index in `files`.
+pub(super) fn sort_by(
+    files: &[String],
+    mut is_better: impl FnMut(usize, &[usize], usize) -> Option<bool>,
+) -> StrictOrder {
+    let mut settled: Vec<usize> = Vec::new();
     let mut pending = None;
     let mut comparisons = 0;
     let mut current_best_case = 0;
     let mut stopped_at = files.len();
 
-    for (index, candidate) in files.iter().enumerate() {
+    for index in 0..files.len() {
         let (mut lo, mut hi) = (0, settled.len());
 
         while lo < hi {
             let mid = (lo + hi) / 2;
-            let pivot = settled[mid];
             current_best_case += 1;
 
-            let Some(is_candidate_better) = resolve(&votes, candidate, pivot) else {
-                pending = Some((candidate.clone(), pivot.clone()));
+            let Some(is_candidate_better) = is_better(index, &settled, mid) else {
+                pending = Some((files[index].clone(), files[settled[mid]].clone()));
                 break;
             };
 
@@ -75,7 +82,7 @@ pub fn sort(files: &[String], votes: &[Vote]) -> StrictOrder {
             break;
         }
 
-        settled.insert(lo, candidate);
+        settled.insert(lo, index);
     }
 
     // The blocked candidate's own remaining depth isn't projected: the next request recomputes
@@ -87,7 +94,11 @@ pub fn sort(files: &[String], votes: &[Vote]) -> StrictOrder {
         current_best_case += worst_case_insertion_cost(estimated_settled_size);
     }
 
-    let sorted = settled.into_iter().chain(&files[stopped_at..]).cloned().collect();
+    let sorted = settled
+        .into_iter()
+        .chain(stopped_at..files.len())
+        .map(|index| files[index].clone())
+        .collect();
 
     StrictOrder {
         sorted,
@@ -97,8 +108,15 @@ pub fn sort(files: &[String], votes: &[Vote]) -> StrictOrder {
     }
 }
 
+pub(super) fn by_pair<'a>(votes: impl IntoIterator<Item = &'a Vote>) -> HashMap<(&'a str, &'a str), bool> {
+    votes
+        .into_iter()
+        .map(|vote| ((vote.filename1.as_str(), vote.filename2.as_str()), vote.is_greater))
+        .collect()
+}
+
 /// A vote about an undirected pair may have been stored in either direction.
-fn resolve(votes: &HashMap<(&str, &str), bool>, candidate: &str, pivot: &str) -> Option<bool> {
+pub(super) fn resolve(votes: &HashMap<(&str, &str), bool>, candidate: &str, pivot: &str) -> Option<bool> {
     votes
         .get(&(candidate, pivot))
         .copied()

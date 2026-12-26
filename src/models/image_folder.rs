@@ -5,7 +5,7 @@ use laravel::db::values;
 use laravel::model::{create, model};
 use laravel::time::Timestamp;
 
-use crate::models::{ImageFolderFile, SortOrder};
+use crate::models::{ImageFolderFile, ImportedRank, SortOrder};
 use crate::ranking::Vote;
 
 #[model]
@@ -122,15 +122,32 @@ impl ImageFolder {
             .collect())
     }
 
-    /// Every vote recorded for this folder, oldest first: the Elo replay is order-dependent.
+    /// Every vote recorded for this folder, in the order Elo replays them: imported votes first,
+    /// so the ones cast here stay the most recent, then oldest first.
     pub async fn votes(&self) -> laravel::Result<Vec<Vote>> {
         let orders = SortOrder::query()
             .filter(SortOrder::image_folder_id.eq(self.id))
+            .order_by(SortOrder::is_imported.desc())
             .order_by(SortOrder::id)
             .get()
             .await?;
 
         Ok(orders.into_iter().map(Vote::from).collect())
+    }
+
+    /// The orders imported from other folders, oldest import first, each best first.
+    pub async fn imported_orders(&self) -> laravel::Result<Vec<Vec<String>>> {
+        let ranks = ImportedRank::query()
+            .filter(ImportedRank::image_folder_id.eq(self.id))
+            .order_by(ImportedRank::import_number)
+            .order_by(ImportedRank::rank)
+            .get()
+            .await?;
+
+        Ok(ranks
+            .chunk_by(|a, b| a.import_number == b.import_number)
+            .map(|import| import.iter().map(|rank| rank.filename.clone()).collect())
+            .collect())
     }
 
     pub async fn has_votes(&self) -> laravel::Result<bool> {
@@ -162,9 +179,11 @@ impl ImageFolder {
         Ok(())
     }
 
+    /// Imported votes stay: undoing one would only make the app ask it again.
     pub async fn cancel_last_vote(&self) -> laravel::Result<()> {
         SortOrder::query()
             .filter(SortOrder::image_folder_id.eq(self.id))
+            .filter(SortOrder::is_imported.eq(false))
             .order_by(SortOrder::id.desc())
             .limit(1)
             .delete()
@@ -188,7 +207,8 @@ impl ImageFolder {
         (is_inside_root && is_image && target.is_file()).then_some(target)
     }
 
-    async fn tracked_files(&self) -> laravel::Result<Vec<String>> {
+    /// Every file ever seen here, in discovery order, including ones since deleted.
+    pub async fn tracked_files(&self) -> laravel::Result<Vec<String>> {
         ImageFolderFile::query()
             .filter(ImageFolderFile::image_folder_id.eq(self.id))
             .order_by(ImageFolderFile::id)

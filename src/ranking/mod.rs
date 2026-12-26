@@ -3,6 +3,7 @@
 
 pub mod elo;
 pub mod strict;
+pub mod transfer;
 
 /// "Is `filename1` better than `filename2`?" — stored in whichever direction it was asked.
 #[derive(Clone, Debug, PartialEq)]
@@ -10,6 +11,8 @@ pub struct Vote {
     pub filename1: String,
     pub filename2: String,
     pub is_greater: bool,
+    /// Brought in from another folder rather than cast here, so it yields to votes cast here.
+    pub is_imported: bool,
 }
 
 impl Vote {
@@ -18,6 +21,14 @@ impl Vote {
             filename1: filename1.into(),
             filename2: filename2.into(),
             is_greater,
+            is_imported: false,
+        }
+    }
+
+    pub fn imported(self) -> Self {
+        Self {
+            is_imported: true,
+            ..self
         }
     }
 }

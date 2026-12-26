@@ -1259,3 +1259,26 @@ describe('SortApp dual-monitor mode', () => {
         probe.close();
     });
 });
+
+describe('SortApp order import', () => {
+    it('applies the state an order import returns', async () => {
+        const wrapper = mountApp();
+
+        wrapper.findComponent({ name: 'OrderImport' }).vm.$emit('imported', baseState({ sorted: ['new.jpg', 'a.jpg'] }));
+        await flushPromises();
+
+        expect(wrapper.text()).toContain('new.jpg');
+    });
+
+    it('ignores the voting hotkeys while a dropdown has focus', async () => {
+        const wrapper = mountApp();
+        await loadAllImages(wrapper);
+        const select = document.createElement('select');
+        document.body.appendChild(select);
+
+        select.dispatchEvent(new KeyboardEvent('keydown', { key: '1', bubbles: true }));
+
+        expect(axios.post).not.toHaveBeenCalled();
+        select.remove();
+    });
+});

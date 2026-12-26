@@ -2,6 +2,7 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import axios from 'axios';
 import ImageCompareCard from './ImageCompareCard.vue';
+import OrderImport from './OrderImport.vue';
 import RankingSlideshow from './RankingSlideshow.vue';
 import { useFullscreen } from '../composables/useFullscreen';
 import { useDualMonitor } from '../composables/useDualMonitor';
@@ -247,11 +248,12 @@ function handleKeydown(event) {
     // showing exactly that pair, so the shortcut stays meaningful there — the
     // preview also supports choosing via its own button or Space bar). But not
     // while browsing the full ranking slideshow — arbitrary images, not a pair —
-    // or while typing into some future form field.
+    // or while a form field has focus.
     if (
         slideshowOpen.value
         || event.target.tagName === 'INPUT'
         || event.target.tagName === 'TEXTAREA'
+        || event.target.tagName === 'SELECT'
     ) {
         return;
     }
@@ -373,6 +375,8 @@ onUnmounted(() => {
         <p v-if="error" role="alert" class="rounded bg-red-900/60 px-4 py-2 text-sm">
             {{ error }}
         </p>
+
+        <OrderImport :folder="folder" :disabled="loading" @busy="loading = $event" @imported="applyState" />
 
         <div v-if="state.exitSorting && !dualModeActive" class="grid grid-cols-1 gap-8 sm:grid-cols-2">
             <ImageCompareCard

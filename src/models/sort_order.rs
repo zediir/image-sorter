@@ -11,12 +11,20 @@ pub struct SortOrder {
     pub filename1: String,
     pub filename2: String,
     pub is_greater: bool,
+    /// Copied or derived from another folder: replayed first and never cancelled.
+    #[default]
+    pub is_imported: bool,
     pub created_at: Timestamp,
     pub updated_at: Timestamp,
 }
 
 impl From<SortOrder> for Vote {
     fn from(order: SortOrder) -> Self {
-        Vote::new(order.filename1, order.filename2, order.is_greater)
+        Vote {
+            filename1: order.filename1,
+            filename2: order.filename2,
+            is_greater: order.is_greater,
+            is_imported: order.is_imported,
+        }
     }
 }

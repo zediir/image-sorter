@@ -25,7 +25,7 @@ Vitest + `@vue/test-utils` for frontend tests. No Inertia: two server-rendered s
 each mounting one Vue root.
 
 Sessions use the `cookie` driver, the cache the `memory` store, the queue `sync`, so the
-database holds only the app's own three tables.
+database holds only the app's own four tables.
 
 ## Development
 
@@ -37,6 +37,7 @@ npm run build                   # writes public/build/, needed when Vite isn't r
 cargo test                      # Rust tests
 npm test                        # Vitest
 laravel images:copy-top {count} {from} {to} [--order=rating|strict]
+laravel images:apply-order {from} {to} [--order=strict|rating] [--merge]
 laravel images:import-php {path-to-php-database.sqlite}
 ```
 
@@ -54,6 +55,10 @@ to import into a database that already has folders; run `laravel migrate:fresh` 
 | POST | `/folders/{image_folder}/sort-order` | `votes::store`: record a vote |
 | POST | `/folders/{image_folder}/refine-order` | `refinement_votes::store`: optional Elo-refinement vote |
 | POST | `/folders/{image_folder}/cancel` | `vote_cancellations::store`: undo the last vote |
+| GET | `/folders/{image_folder}/order-imports` | `order_imports::index`: folders to import from |
+| GET | `/folders/{image_folder}/order-imports/{source}` | `order_imports::show`: match counts for one of them |
+| GET | `/folders/{image_folder}/order-imports/{source}/progress` | `order_import_progress::show`: how far that comparison is |
+| POST | `/folders/{image_folder}/order-imports` | `order_imports::store`: import its order |
 | GET | `/folders/{image_folder}/image/{filename}` | `images::show`: stream a file |
 
 `{image_folder}` is route model binding to `ImageFolder` (the parameter must be named after
@@ -76,7 +81,8 @@ mount, every action goes through axios, and each response replaces the Vue state
 
 `actions::folder_state::current(&ImageFolder)` is the single source of truth for the state
 JSON (`FolderState`, serialized as camelCase). It lists the folder's images, re-orders them
-with `ImageFolder::discovery_order`, fetches the votes once, and runs `strict::sort`,
+with `ImageFolder::discovery_order`, fetches the votes once, and runs `transfer::sort`
+(`strict::sort` plus any imported order),
 `elo::ratings`, and `elo::rank`. Once nothing is pending, it also runs
 `elo::next_refinement_pair`. `totalSorted` is a diagnostic: the common-prefix length against
 the previous call, cached under `lastSort:{id}`. It is deliberately not shown in the UI.
@@ -115,6 +121,37 @@ These are pure functions over `&[String]` files and `&[Vote]`, unit-tested witho
   to find the true smallest remaining gap. It returns `None` once every neighbor pair has
   been voted on.
 
+## Importing an order from another folder
+
+`actions::order_import::run(target, source, order, merge)` gives a folder what another folder
+knows about the images they share. The console command and `order_imports::store` both call it.
+
+- **Matching** (`actions::image_matching`): by content only (size, then BLAKE3 hash). A shared
+  filename proves nothing, since cameras reuse names, and `images:copy-top` renames its copies.
+  Filenames only pair up identical copies; copies that still can't be told apart are skipped
+  and counted as `ambiguous`. `different` counts shared filenames whose content differs, so an
+  image edited or re-saved in one folder doesn't match. Hashes are remembered in memory until a
+  file's size or modification time changes, so the import doesn't re-read what its preview read.
+- **Progress**: `order_import` lists each running comparison in memory, counted in bytes.
+  `OrderImport.vue` polls `GET .../order-imports/{source}/progress` (`{percent}`, `null` when
+  nothing is running or the total isn't known yet), and the console command shows a bar. The
+  comparing routes opt out of the framework's 30-second request limit (`Timeout::none()`).
+- **Planning** (`ranking::transfer::plan`, pure): the target's placed files keep their place at
+  the front of the discovery order, then come the other shared files in the source's discovery
+  order, then the rest. A lone first file is "placed" without a vote, so it isn't kept in front.
+  Source votes are copied unless the target already answers that pair, directly or by
+  implication, and pairs only the source's order answers are written as votes too.
+- **Sorting afterwards** (`ranking::transfer::sort`): the source's order is also kept in
+  `imported_ranks`, because once the target has files of its own, later insertions ask pairs
+  that couldn't be foreseen at import time. A step is answered by, in order: the folder's own
+  votes, what those imply through the settled order, imported votes, then imported orders
+  (oldest first). These answers are derived on every request and never stored, so cancelling a
+  vote undoes what followed from it. A folder without imports runs plain `strict::sort`.
+- **Merging**: without `merge`, a target that has votes is left untouched and the endpoint
+  answers `409 {needsMerge: true, preview}`. Unlike the vote routes' `409`, that body isn't a
+  `FolderState`; `OrderImport.vue` turns it into a question. Existing votes always win.
+- A successful import answers with the `FolderState` plus an `import` summary.
+
 ## Data model (`src/models/`, `database/migrations/`)
 
 - `image_folders`: `path` and `label`. `path` is unique and canonicalized with
@@ -128,7 +165,11 @@ These are pure functions over `&[String]` files and `&[Vote]`, unit-tested witho
 - `sort_orders`: `image_folder_id` (cascade on delete), `filename1`, `filename2`, and
   `is_greater` ("filename1 is better"), unique per folder and direction. The same pair may
   exist in different folders. Rows aren't normalized across direction, because the strict
-  sort only asks about a pair once, in a fixed direction.
+  sort only asks about a pair once, in a fixed direction. `is_imported` marks votes that came
+  from another folder: `ImageFolder::votes` returns them first, so Elo replays them before the
+  folder's own votes, and `cancel_last_vote` skips them.
+- `imported_ranks`: the orders imported from other folders (`import_number`, `filename`,
+  `rank`), cascade on delete.
 
 Migrations are forward-only and compiled into the binary.
 
@@ -227,7 +268,7 @@ composable (`handleKeydown`, `requestBothFullscreen`).
   Keyboard shortcuts: `1`/`2` choose file1/file2 — this **still works while the
   comparison preview is open** (see `RankingSlideshow` below for why), but not while
   browsing the full ranking slideshow (arbitrary images, not a pair) or while
-  `event.target` is an `INPUT`/`TEXTAREA`. Renders, top to bottom: a progress bar
+  `event.target` is an `INPUT`/`TEXTAREA`/`SELECT`. Renders, top to bottom: a progress bar
   (`comparisons / currentBestCase`, 100% when `currentBestCase` is 0 to avoid
   divide-by-zero), the header (folder label, back link, a "Placed: {{
   placedFilenames.size }} / {{ state.sorted.length }}" stat, "Cancel last choice"), the
@@ -255,6 +296,11 @@ composable (`handleKeydown`, `requestBothFullscreen`).
   line below it) whenever `state.refinementFile1` is null; if it goes null *while
   already refining* (every close pair got exhausted mid-session), the compare cards
   are replaced with that same explanatory message rather than disappearing outright.
+- **`OrderImport.vue`** — the "Import order from another folder…" control on the sort page,
+  available whether or not the folder has votes. Lists the other folders, shows the match
+  counts for the chosen one, and imports; a `409` with `needsMerge` becomes the merge
+  question. Emits `imported` (the new state, passed to `applyState()`) and `busy` (which
+  drives `SortApp`'s `loading`, so no vote is cast mid-import).
 - **`ImageCompareCard.vue`** — one image (click emits `preview`) + a "This one is
   better" button (emits `select`; shows a `(1)`/`(2)` hint if a `hotkey` prop is
   passed — purely a label, the actual key handling lives in `SortApp`). Image capped
