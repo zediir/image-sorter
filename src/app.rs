@@ -1,18 +1,1287 @@
-use laravel::Application;
-use laravel::foundation::ApplicationBuilder;
+//! The windows. egui has no widget tree to keep in sync: `App::show` runs for every frame, draws
+//! what the state says right now, and changes the state when something was clicked or pressed.
 
-use crate::routes;
+use std::error::Error;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::{Duration, Instant};
 
-laravel::db::migrations!(fn migrations = "database/migrations");
+use eframe::egui::{
+    self, Align, Button, Color32, Context, Key, Layout, Panel, ProgressBar, Rect, RichText, ScrollArea, Sense, Ui,
+    UiBuilder, ViewportBuilder, ViewportId, vec2,
+};
 
-pub fn configure() -> ApplicationBuilder {
-    Application::configure()
-        .with_migrations(migrations())
-        .with_routing(|routing, _| {
-            routing.web(routes::web::routes).health("/up");
-        })
+use crate::dialogs::{self, Dialog};
+use crate::export::copy_ranked;
+use crate::goal::Goal;
+use crate::images::{self, Images};
+use crate::import::{self, Comparison, Outcome};
+use crate::monitors::{Coverage, Monitors, Spread};
+use crate::session::Session;
+use crate::store::{Folder, Store};
+use crate::thumbnails;
+use crate::view::View;
+
+const GREEN: Color32 = Color32::from_rgb(74, 222, 128);
+pub const AMBER: Color32 = Color32::from_rgb(251, 191, 36);
+const BLUE: Color32 = Color32::from_rgb(37, 99, 235);
+
+const EMERALD: Color32 = Color32::from_rgb(5, 150, 105);
+
+/// Thumbnails get at least this wide. A wider ranking panel fits more of them side by side.
+const THUMBNAIL_WIDTH: f32 = 120.0;
+const THUMBNAIL_HEIGHT: f32 = 90.0;
+
+const CELEBRATION: Duration = Duration::from_secs(5);
+
+const FAVORITE_SPREAD: &str = "favorite_spread";
+
+pub struct App {
+    store: Store,
+    images: Images,
+    thumbnails: Images,
+    screen: Screen,
+    message: Option<Message>,
+    /// Sends the outcome of copying images, while that's going on in the background.
+    copying: Option<Receiver<Message>>,
+    monitors: Monitors,
+    /// The ways to spread a pair over two monitors, the one in use first.
+    spreads: Vec<Spread>,
+    /// The way chosen last time, remembered between runs.
+    favorite_spread: Option<Spread>,
+    /// Shows only the images, on the whole monitor.
+    is_full_screen: bool,
 }
 
-pub fn create() -> Application {
-    configure().create()
+struct Message {
+    text: String,
+    is_error: bool,
+}
+
+enum Screen {
+    Folders(Vec<Folder>),
+    Sorting(Box<Sorting>),
+}
+
+struct Sorting {
+    session: Session,
+    showing: Showing,
+    ranking: Ranking,
+    view: View,
+    dialog: Option<Dialog>,
+    goal: Option<Goal>,
+    /// The goal being congratulated on, and until when.
+    celebration: Option<(usize, Instant)>,
+    /// Scrolls the ranking to this position in the next frame.
+    scroll_to: Option<usize>,
+}
+
+/// What the image area shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Showing {
+    SideBySide,
+    /// One image of the pair (0 or 1), to flip between them in place.
+    Flip(usize),
+    /// Each image of the pair fills one monitor.
+    TwoMonitors,
+    /// An image from the ranking, by position.
+    Browse(usize),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum Ranking {
+    Strict,
+    Rating,
+}
+
+impl Ranking {
+    /// The folder's images in this order, best first.
+    pub fn of(self, session: &Session) -> &[String] {
+        match self {
+            Ranking::Strict => &session.strict.sorted,
+            Ranking::Rating => &session.rated,
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub enum Action {
+    OpenFolder(Folder),
+    AddFolder(PathBuf),
+    CloseFolder,
+    Choose { is_first_better: bool },
+    Undo,
+    Refine(bool),
+    Show(Showing),
+    ToggleFlip,
+    ToggleTwoMonitors,
+    ToggleFullScreen,
+    NextSpread,
+    Step(isize),
+    Back,
+    Rescan,
+    AskForGoal { is_change: bool },
+    SetGoal { target: usize, is_change: bool },
+    ClearGoal,
+    AskForImport,
+    CompareWith(Folder),
+    Import { merge: bool },
+    AskForCopies,
+    ChooseCopyDestination { count: usize, ranking: Ranking },
+    CloseDialog,
+}
+
+impl Sorting {
+    fn ranked(&self) -> &[String] {
+        self.ranking.of(&self.session)
+    }
+
+    /// The images needed now and, after them, the ones that could be needed next.
+    fn wanted(&self) -> Vec<PathBuf> {
+        let mut files: Vec<&String> = Vec::new();
+        let next = self.session.possible_next_pairs();
+
+        if let Showing::Browse(position) = self.showing {
+            for position in [Some(position), Some(position + 1), position.checked_sub(1)] {
+                files.extend(position.and_then(|position| self.ranked().get(position)));
+            }
+        }
+
+        for (file1, file2) in self.session.pair().into_iter().chain(&next) {
+            files.extend([file1, file2]);
+        }
+
+        let mut paths = Vec::new();
+        for file in files {
+            let path = self.session.path_of(file);
+            if !paths.contains(&path) {
+                paths.push(path);
+            }
+        }
+
+        paths
+    }
+}
+
+impl App {
+    pub fn new(
+        context: &Context,
+        store: Store,
+        storage: Option<&dyn eframe::Storage>,
+        thumbnail_directory: Option<PathBuf>,
+    ) -> rusqlite::Result<App> {
+        context.set_theme(egui::Theme::Dark);
+
+        Ok(App {
+            screen: Screen::Folders(store.folders()?),
+            store,
+            images: Images::new(context, 4, 6, images::load),
+            thumbnails: Images::new(context, 2, 400, move |path| {
+                thumbnails::load(path, thumbnail_directory.as_deref())
+            }),
+            message: None,
+            copying: None,
+            monitors: Monitors::default(),
+            spreads: Vec::new(),
+            favorite_spread: storage.and_then(|storage| eframe::get_value(storage, FAVORITE_SPREAD)),
+            is_full_screen: false,
+        })
+    }
+
+    pub fn show(&mut self, ui: &mut Ui) {
+        let mut actions = Vec::new();
+
+        if let Some(message) = self.copying.as_ref().and_then(|copying| copying.try_recv().ok()) {
+            self.message = Some(message);
+            self.copying = None;
+        }
+
+        if let Some(message) = &self.message {
+            let mut is_dismissed = false;
+            Panel::top("message").show(ui, |ui| {
+                ui.horizontal(|ui| {
+                    ui.colored_label(if message.is_error { AMBER } else { GREEN }, &message.text);
+                    is_dismissed = ui.button("Dismiss").clicked();
+                });
+            });
+            if is_dismissed {
+                self.message = None;
+            }
+        }
+
+        match &mut self.screen {
+            Screen::Folders(folders) => show_folders(ui, folders, &mut actions),
+            Screen::Sorting(sorting) => {
+                match &mut sorting.dialog {
+                    Some(dialog) => dialog.show(ui.ctx(), &sorting.session, &mut actions),
+                    None => read_keys(ui, sorting.showing, &mut actions),
+                }
+
+                // Files are usually added or deleted in some other program...
+                if ui.input(|input| input.events.contains(&egui::Event::WindowFocused(true))) {
+                    actions.push(Action::Rescan);
+                }
+
+                match self.spreads.first() {
+                    Some(spread) if sorting.showing == Showing::TwoMonitors => {
+                        if !self.monitors.has(*spread) {
+                            // One was unplugged...
+                            actions.push(Action::Back);
+                        }
+                        let second_monitor = self.monitors.number(spread.second);
+                        show_two_monitors(ui, sorting, &mut self.images, second_monitor, &mut actions);
+                    }
+                    _ if self.is_full_screen && sorting.session.pair().is_some() => {
+                        show_full_screen(ui, sorting, &mut self.images);
+                    }
+                    _ => {
+                        let has_two_monitors = self.monitors.has_two();
+                        Panel::top("header").show(ui, |ui| show_header(ui, sorting, has_two_monitors, &mut actions));
+                        Panel::right("ranking")
+                            .default_size(300.0)
+                            .show(ui, |ui| show_ranking(ui, sorting, &mut self.thumbnails, &mut actions));
+                        show_comparison(ui, sorting, &mut self.images, &mut actions);
+                    }
+                }
+                show_celebration(ui.ctx(), sorting.celebration);
+            }
+        }
+
+        for action in actions {
+            if let Err(error) = self.act(ui.ctx(), action) {
+                self.message = Some(Message {
+                    text: error.to_string(),
+                    is_error: true,
+                });
+            }
+        }
+    }
+
+    fn coverage(&self) -> Coverage {
+        match &self.screen {
+            Screen::Sorting(sorting) if sorting.showing == Showing::TwoMonitors => Coverage::Monitor(
+                self.monitors
+                    .number(self.spreads.first().map_or(0, |spread| spread.first)),
+            ),
+            Screen::Sorting(_) if self.is_full_screen => Coverage::CurrentMonitor,
+            _ => Coverage::Window,
+        }
+    }
+
+    fn act(&mut self, context: &Context, action: Action) -> Result<(), Box<dyn Error>> {
+        let old_coverage = self.coverage();
+
+        match (&mut self.screen, action) {
+            (_, Action::OpenFolder(folder)) => {
+                let session = Session::open(&mut self.store, folder)?;
+                let goal = self.store.goal(&session.folder)?;
+                self.screen = Screen::Sorting(Box::new(Sorting {
+                    session,
+                    showing: Showing::SideBySide,
+                    ranking: Ranking::Strict,
+                    view: View::default(),
+                    dialog: None,
+                    goal,
+                    celebration: None,
+                    scroll_to: None,
+                }));
+            }
+            (_, Action::AddFolder(path)) => {
+                let path = dunce::canonicalize(path)?;
+                if !path.is_dir() {
+                    return Err("That isn't a folder.".into());
+                }
+                let folder = self.store.register(&path.to_string_lossy())?;
+                return self.act(context, Action::OpenFolder(folder));
+            }
+            (_, Action::CloseFolder) => self.screen = Screen::Folders(self.store.folders()?),
+            (_, Action::ToggleFullScreen) => self.is_full_screen = !self.is_full_screen,
+            (_, Action::NextSpread) => {
+                if !self.spreads.is_empty() {
+                    self.spreads.rotate_left(1);
+                    self.favorite_spread = self.spreads.first().copied();
+                }
+            }
+
+            (Screen::Sorting(sorting), action) => {
+                let old_pair = sorting.session.pair().cloned();
+
+                match action {
+                    Action::Choose { is_first_better } => {
+                        // Voting on an image that isn't on screen yet would be a guess...
+                        let Some((file1, file2)) = &old_pair else { return Ok(()) };
+                        for file in [file1, file2] {
+                            if self.images.get(&sorting.session.path_of(file)).is_none() {
+                                return Ok(());
+                            }
+                        }
+                        sorting.session.choose(&mut self.store, is_first_better)?;
+                    }
+                    Action::Undo => {
+                        sorting.session.undo(&self.store)?;
+                    }
+                    Action::Refine(refining) => sorting.session.refining = refining,
+                    Action::Show(showing) => sorting.showing = showing,
+                    Action::ToggleFlip => {
+                        sorting.showing = match sorting.showing {
+                            Showing::Flip(shown) => Showing::Flip(1 - shown),
+                            _ => Showing::Flip(0),
+                        }
+                    }
+                    Action::ToggleTwoMonitors => {
+                        if sorting.showing == Showing::TwoMonitors {
+                            sorting.showing = Showing::SideBySide;
+                        } else if self.monitors.has_two() {
+                            self.spreads = self.monitors.spreads(self.favorite_spread);
+                            sorting.showing = Showing::TwoMonitors;
+                        } else {
+                            self.is_full_screen = !self.is_full_screen;
+                        }
+                    }
+                    Action::Step(step) => {
+                        if let Showing::Browse(position) = sorting.showing {
+                            let last = sorting.ranked().len().saturating_sub(1);
+                            let position = position.saturating_add_signed(step).min(last);
+                            sorting.showing = Showing::Browse(position);
+                            sorting.scroll_to = Some(position);
+                        }
+                    }
+                    Action::Back if sorting.showing == Showing::SideBySide => self.is_full_screen = false,
+                    Action::Back => sorting.showing = Showing::SideBySide,
+                    Action::Rescan => sorting.session.rescan(&mut self.store)?,
+
+                    Action::AskForGoal { is_change } => {
+                        sorting.dialog = Some(Dialog::Goal {
+                            target: sorting.goal.map_or(100, |goal| goal.target),
+                            is_change,
+                        });
+                    }
+                    Action::SetGoal { target, is_change } => {
+                        sorting.dialog = None;
+                        sorting.goal = Some(match sorting.goal {
+                            Some(goal) if is_change => Goal { target, ..goal },
+                            _ => Goal::new(target, sorting.session.vote_count()),
+                        });
+                        self.store.save_goal(&sorting.session.folder, sorting.goal)?;
+                    }
+                    Action::ClearGoal => {
+                        sorting.goal = None;
+                        self.store.save_goal(&sorting.session.folder, None)?;
+                    }
+
+                    Action::AskForImport => {
+                        let mut folders = self.store.folders()?;
+                        folders.retain(|folder| *folder != sorting.session.folder);
+                        sorting.dialog = Some(Dialog::Import(dialogs::Import::new(folders)));
+                    }
+                    Action::CompareWith(source) => {
+                        if let Some(Dialog::Import(import)) = &mut sorting.dialog {
+                            import.comparison = Some(Comparison::start(&source, &sorting.session.folder));
+                            import.source = Some(source);
+                            import.is_asking_to_merge = false;
+                        }
+                    }
+                    Action::Import { merge } => {
+                        let Some(Dialog::Import(import)) = &mut sorting.dialog else {
+                            return Ok(());
+                        };
+                        let (Some(source), Some(comparison)) = (&import.source, &mut import.comparison) else {
+                            return Ok(());
+                        };
+                        let Some(Ok(compared)) = comparison.result() else {
+                            return Ok(());
+                        };
+                        let folder = sorting.session.folder.clone();
+
+                        match import::run(&mut self.store, &folder, source, import.order, &compared.matches, merge)? {
+                            Outcome::NeedsMerge => import.is_asking_to_merge = true,
+                            Outcome::NothingToImport => {
+                                return Err("That folder has nothing to import: it hasn't been sorted yet.".into());
+                            }
+                            Outcome::Imported(summary) => {
+                                sorting.dialog = None;
+                                sorting.session = Session::open(&mut self.store, folder)?;
+                                self.message = Some(Message {
+                                    text: imported(&summary),
+                                    is_error: false,
+                                });
+                            }
+                        }
+                    }
+
+                    Action::AskForCopies => {
+                        sorting.dialog = Some(Dialog::CopyTop {
+                            count: sorting.session.files.len().min(50),
+                            ranking: Ranking::Rating,
+                        });
+                    }
+                    Action::ChooseCopyDestination { count, ranking } => {
+                        let Some(destination) = rfd::FileDialog::new().pick_folder() else {
+                            return Ok(());
+                        };
+                        if dunce::canonicalize(&destination)? == dunce::canonicalize(&sorting.session.folder.path)? {
+                            return Err("Pick a different folder than the one being copied from.".into());
+                        }
+                        sorting.dialog = None;
+                        let images = dialogs::best(&sorting.session, count, ranking);
+                        self.copying = Some(start_copying(images, destination, context.clone()));
+                    }
+                    Action::CloseDialog => sorting.dialog = None,
+
+                    Action::OpenFolder(_)
+                    | Action::AddFolder(_)
+                    | Action::CloseFolder
+                    | Action::ToggleFullScreen
+                    | Action::NextSpread => {}
+                }
+
+                if let Some(goal) = &mut sorting.goal {
+                    let before = *goal;
+                    if goal.update(sorting.session.vote_count()) {
+                        sorting.celebration = Some((goal.target, Instant::now() + CELEBRATION));
+                    }
+                    if *goal != before {
+                        self.store.save_goal(&sorting.session.folder, sorting.goal)?;
+                    }
+                }
+
+                if sorting.session.pair().is_none() && !matches!(sorting.showing, Showing::Browse(_)) {
+                    sorting.showing = Showing::SideBySide;
+                }
+
+                let is_new_pair = sorting.session.pair() != old_pair.as_ref();
+                if is_new_pair {
+                    sorting.view = View::default();
+                    if let Showing::Flip(_) = sorting.showing {
+                        sorting.showing = Showing::Flip(0);
+                    }
+                }
+            }
+            (Screen::Folders(_), _) => return Ok(()),
+        }
+
+        if let Screen::Sorting(sorting) = &self.screen {
+            self.images.want(&sorting.wanted());
+        }
+
+        for command in old_coverage.change_to(self.coverage()) {
+            context.send_viewport_cmd(command);
+        }
+
+        context.request_repaint();
+
+        Ok(())
+    }
+}
+
+impl eframe::App for App {
+    fn ui(&mut self, ui: &mut Ui, frame: &mut eframe::Frame) {
+        self.monitors = Monitors::of_window(frame);
+        self.show(ui);
+    }
+
+    fn save(&mut self, storage: &mut dyn eframe::Storage) {
+        eframe::set_value(storage, FAVORITE_SPREAD, &self.favorite_spread);
+    }
+}
+
+/// Keyboard shortcuts. Called for each window, since only the focused one hears a key press.
+fn read_keys(ui: &Ui, showing: Showing, actions: &mut Vec<Action>) {
+    let is_browsing = matches!(showing, Showing::Browse(_));
+
+    ui.input(|input| {
+        let pressed = |key| input.key_pressed(key);
+
+        if !is_browsing {
+            if pressed(Key::Num1) {
+                actions.push(Action::Choose { is_first_better: true });
+            } else if pressed(Key::Num2) {
+                actions.push(Action::Choose { is_first_better: false });
+            }
+        }
+
+        if pressed(Key::Backspace) || (input.modifiers.command && pressed(Key::Z)) {
+            actions.push(Action::Undo);
+        }
+        if pressed(Key::Space) && !is_browsing && showing != Showing::TwoMonitors {
+            actions.push(Action::ToggleFlip);
+        }
+        if pressed(Key::F) {
+            actions.push(Action::ToggleTwoMonitors);
+        }
+        if pressed(Key::S) && showing == Showing::TwoMonitors {
+            actions.push(Action::NextSpread);
+        }
+        if pressed(Key::F11) && showing != Showing::TwoMonitors {
+            actions.push(Action::ToggleFullScreen);
+        }
+        if pressed(Key::ArrowLeft) {
+            actions.push(Action::Step(-1));
+        }
+        if pressed(Key::ArrowRight) {
+            actions.push(Action::Step(1));
+        }
+        if pressed(Key::Escape) {
+            actions.push(Action::Back);
+        }
+    });
+}
+
+fn show_folders(ui: &mut Ui, folders: &[Folder], actions: &mut Vec<Action>) {
+    for file in ui.input(|input| input.raw.dropped_files.clone()) {
+        actions.push(Action::AddFolder(file.path().to_owned()));
+    }
+
+    egui::CentralPanel::default().show(ui, |ui| {
+        ui.vertical_centered(|ui| {
+            ui.set_max_width(640.0);
+            ui.add_space(40.0);
+            ui.heading("Image folders");
+            ui.add_space(16.0);
+
+            for folder in folders {
+                let button = Button::new(RichText::new(&folder.label).strong());
+                if ui.add_sized([ui.available_width(), 40.0], button).clicked() {
+                    actions.push(Action::OpenFolder(folder.clone()));
+                }
+                ui.weak(&folder.path);
+                ui.add_space(12.0);
+            }
+
+            ui.add_space(16.0);
+            if primary_button(ui, "Add folder…").clicked() {
+                actions.extend(rfd::FileDialog::new().pick_folder().map(Action::AddFolder));
+            }
+            ui.weak("or drop a folder here");
+        });
+    });
+}
+
+fn show_comparison(ui: &mut Ui, sorting: &mut Sorting, images: &mut Images, actions: &mut Vec<Action>) {
+    egui::CentralPanel::default().show(ui, |ui| {
+        let area = ui.available_rect_before_wrap();
+
+        if let Showing::Browse(position) = sorting.showing {
+            let Some(file) = sorting.ranked().get(position).cloned() else {
+                return;
+            };
+            let caption = format!("{} / {}   {file}", position + 1, sorting.ranked().len());
+
+            show_image(
+                ui,
+                area,
+                &sorting.session.path_of(&file),
+                &mut sorting.view,
+                images,
+                |ui| {
+                    ui.label(caption);
+                    if ui.button("Back to comparing (Esc)").clicked() {
+                        actions.push(Action::Back);
+                    }
+                },
+            );
+            return;
+        }
+
+        let Some((file1, file2)) = sorting.session.pair().cloned() else {
+            show_done(ui, sorting, actions);
+            return;
+        };
+
+        let shown = pair_areas(area, sorting.showing);
+
+        for (index, area) in shown {
+            let file = [&file1, &file2][index];
+
+            show_image(
+                ui,
+                area,
+                &sorting.session.path_of(file),
+                &mut sorting.view,
+                images,
+                |ui| {
+                    if primary_button(ui, &format!("This one is better ({})", index + 1)).clicked() {
+                        actions.push(Action::Choose {
+                            is_first_better: index == 0,
+                        });
+                    }
+                    ui.weak(file);
+                },
+            );
+        }
+    });
+}
+
+fn show_header(ui: &mut Ui, sorting: &Sorting, has_two_monitors: bool, actions: &mut Vec<Action>) {
+    let strict = &sorting.session.strict;
+
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        if ui.button("All folders").clicked() {
+            actions.push(Action::CloseFolder);
+        }
+        ui.scope(|ui| {
+            ui.set_max_width(200.0);
+            ui.add(egui::Label::new(RichText::new(&sorting.session.folder.label).heading()).truncate());
+        });
+        ui.label(format!(
+            "Placed: {} / {}",
+            sorting.session.placed.len(),
+            sorting.session.files.len()
+        ));
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            let has_pair = sorting.session.pair().is_some();
+
+            if ui.button("Undo (Backspace)").clicked() {
+                actions.push(Action::Undo);
+            }
+            if has_two_monitors && ui.add_enabled(has_pair, Button::new("Two monitors (F)")).clicked() {
+                actions.push(Action::ToggleTwoMonitors);
+            }
+            if ui.add_enabled(has_pair, Button::new("Full screen (F11)")).clicked() {
+                actions.push(Action::ToggleFullScreen);
+            }
+            if ui.add_enabled(has_pair, Button::new("Flip (Space)")).clicked() {
+                actions.push(Action::ToggleFlip);
+            }
+            if ui.add_enabled(has_pair, Button::new("Side by side (Esc)")).clicked() {
+                actions.push(Action::Back);
+            }
+        });
+    });
+
+    let total = strict.current_best_case;
+    let progress = if total == 0 {
+        1.0
+    } else {
+        strict.comparisons as f32 / total as f32
+    };
+    ui.add(
+        ProgressBar::new(progress)
+            .fill(BLUE)
+            .text(format!("{} of about {total} comparisons", strict.comparisons)),
+    );
+    ui.horizontal(|ui| {
+        show_goal(ui, sorting, actions);
+
+        ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
+            if ui.button("Copy the best…").clicked() {
+                actions.push(Action::AskForCopies);
+            }
+            if ui.button("Import an order…").clicked() {
+                actions.push(Action::AskForImport);
+            }
+        });
+    });
+    ui.add_space(4.0);
+}
+
+fn show_ranking(ui: &mut Ui, sorting: &mut Sorting, thumbnails: &mut Images, actions: &mut Vec<Action>) {
+    ui.add_space(4.0);
+    ui.horizontal(|ui| {
+        ui.selectable_value(&mut sorting.ranking, Ranking::Strict, "Strict order");
+        ui.selectable_value(&mut sorting.ranking, Ranking::Rating, "Rating order");
+    });
+    ui.horizontal(|ui| {
+        ui.colored_label(GREEN, "Placed");
+        ui.colored_label(AMBER, "Not yet placed");
+    });
+    ui.separator();
+
+    let scroll_to = sorting.scroll_to.take();
+    let files = sorting.ranked();
+    let gap = ui.spacing().item_spacing.y;
+    let scroll_bar = ui.spacing().scroll.allocated_width();
+    let width = ui.available_width() - scroll_bar;
+    let columns = ((width / THUMBNAIL_WIDTH) as usize).max(1);
+    let cell = vec2((width - gap * (columns - 1) as f32) / columns as f32, THUMBNAIL_HEIGHT);
+
+    let mut scroll_area = ScrollArea::vertical().auto_shrink(false);
+    if let Some(position) = scroll_to {
+        let above = (position / columns) as f32 * (cell.y + gap);
+        scroll_area = scroll_area.vertical_scroll_offset((above - (ui.available_height() - cell.y) / 2.0).max(0.0));
+    }
+
+    scroll_area.show_rows(ui, cell.y, files.len().div_ceil(columns), |ui, rows| {
+        let shown = rows.start * columns..(rows.end * columns).min(files.len());
+        // A little further than what's visible, for scrolling.
+        let soon = shown.end..(shown.end + 4 * columns).min(files.len());
+        let wanted: Vec<PathBuf> = shown
+            .chain(soon)
+            .map(|position| sorting.session.path_of(&files[position]))
+            .collect();
+        thumbnails.want(&wanted);
+
+        for row in rows {
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = gap;
+
+                for position in (row * columns..(row + 1) * columns).take_while(|&position| position < files.len()) {
+                    if show_thumbnail(ui, cell, sorting, position, &files[position], thumbnails).clicked() {
+                        actions.push(Action::Show(Showing::Browse(position)));
+                    }
+                }
+            });
+        }
+    });
+}
+
+/// One image of the ranking, with its position in the corner.
+fn show_thumbnail(
+    ui: &mut Ui,
+    size: egui::Vec2,
+    sorting: &Sorting,
+    position: usize,
+    file: &str,
+    thumbnails: &mut Images,
+) -> egui::Response {
+    let (area, response) = ui.allocate_exact_size(size, Sense::click());
+    let label = format!("{}. {file}", position + 1);
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, true, &label));
+
+    let painter = ui.painter_at(area);
+    let color = if sorting.session.placed.contains(file) {
+        GREEN
+    } else {
+        AMBER
+    };
+    let is_open = sorting.showing == Showing::Browse(position);
+
+    painter.rect_filled(area, 4.0, ui.visuals().extreme_bg_color);
+
+    match thumbnails.get(&sorting.session.path_of(file)) {
+        Some(Ok(picture)) => View::default().draw(ui, area, picture),
+        Some(Err(_)) => {
+            painter.text(
+                area.center(),
+                egui::Align2::CENTER_CENTER,
+                "Couldn't open",
+                egui::FontId::proportional(12.0),
+                ui.visuals().weak_text_color(),
+            );
+        }
+        None => {}
+    }
+
+    let number = painter.layout_no_wrap((position + 1).to_string(), egui::FontId::proportional(13.0), color);
+    let badge = Rect::from_min_size(area.min, number.size() + vec2(10.0, 4.0));
+    painter.rect_filled(badge, 4.0, Color32::from_black_alpha(190));
+    painter.galley(badge.min + vec2(5.0, 2.0), number, color);
+
+    if is_open || response.hovered() {
+        let stroke = egui::Stroke::new(2.0, if is_open { BLUE } else { Color32::GRAY });
+        painter.rect_stroke(area, 4.0, stroke, egui::StrokeKind::Inside);
+    }
+
+    response.on_hover_text(label)
+}
+
+fn show_done(ui: &mut Ui, sorting: &Sorting, actions: &mut Vec<Action>) {
+    let session = &sorting.session;
+
+    ui.vertical_centered(|ui| {
+        ui.add_space(80.0);
+        ui.heading(if session.files.is_empty() {
+            "No images in this folder"
+        } else {
+            "Sorting done"
+        });
+        ui.add_space(12.0);
+
+        if session.refinement_pair.is_none() {
+            ui.weak("There are no close ratings left to compare.");
+        } else if primary_button(ui, "Keep refining ratings").clicked() {
+            actions.push(Action::Refine(true));
+        }
+
+        if sorting.goal.is_some_and(|goal| !goal.reached) {
+            ui.weak(match session.refinement_pair {
+                Some(_) => "Keep refining to reach your goal.",
+                None => "Your goal is kept for when this folder gets more images.",
+            });
+        }
+    });
+}
+
+fn show_goal(ui: &mut Ui, sorting: &Sorting, actions: &mut Vec<Action>) {
+    let Some(goal) = sorting.goal else {
+        if ui.button("Set a goal…").clicked() {
+            actions.push(Action::AskForGoal { is_change: false });
+        }
+        return;
+    };
+
+    let done = goal.done(sorting.session.vote_count());
+    let label = if goal.reached { "Goal reached" } else { "Goal" };
+
+    ui.label(format!("{label}: {done} / {}", goal.target));
+    ui.add(
+        ProgressBar::new(done as f32 / goal.target as f32)
+            .desired_width(140.0)
+            .desired_height(8.0)
+            .fill(EMERALD),
+    );
+
+    if goal.reached {
+        if ui.button(format!("Another {}", goal.target)).clicked() {
+            actions.push(Action::SetGoal {
+                target: goal.target,
+                is_change: false,
+            });
+        }
+        if ui.button("New goal…").clicked() {
+            actions.push(Action::AskForGoal { is_change: false });
+        }
+    } else if ui.button("Change…").clicked() {
+        actions.push(Action::AskForGoal { is_change: true });
+    }
+    if ui.button("Clear").clicked() {
+        actions.push(Action::ClearGoal);
+    }
+}
+
+/// Drawn over everything, and never in the way of a click.
+fn show_celebration(context: &Context, celebration: Option<(usize, Instant)>) {
+    let Some((target, until)) = celebration else { return };
+    let Some(left) = until.checked_duration_since(Instant::now()) else {
+        return;
+    };
+    let ratings = if target == 1 { "rating" } else { "ratings" };
+
+    egui::Area::new(egui::Id::unique("celebration"))
+        .order(egui::Order::Foreground)
+        .anchor(egui::Align2::CENTER_TOP, vec2(0.0, 80.0))
+        .interactable(false)
+        .show(context, |ui| {
+            egui::Frame::new()
+                .fill(EMERALD)
+                .corner_radius(8)
+                .inner_margin(egui::Margin::symmetric(32, 16))
+                .show(ui, |ui| {
+                    let text = format!("Goal reached: {target} {ratings}!");
+                    ui.label(RichText::new(text).size(24.0).strong().color(Color32::WHITE));
+                });
+        });
+
+    context.request_repaint_after(left);
+}
+
+fn imported(summary: &import::Summary) -> String {
+    let mut text = format!(
+        "Matched {} images and imported {} votes.",
+        summary.matched, summary.votes_added
+    );
+    if summary.conflicts > 0 {
+        text += &format!(
+            " Kept your existing choice over {} conflicting votes.",
+            summary.conflicts
+        );
+    }
+
+    text
+}
+
+fn start_copying(images: Vec<PathBuf>, destination: PathBuf, context: Context) -> Receiver<Message> {
+    let (sender, receiver) = channel();
+
+    std::thread::spawn(move || {
+        let message = match copy_ranked(&images, &destination) {
+            Ok(failed) if failed.is_empty() => Message {
+                text: format!("Copied {} images to {}.", images.len(), destination.display()),
+                is_error: false,
+            },
+            Ok(failed) => Message {
+                text: format!("{} of {} images couldn't be copied.", failed.len(), images.len()),
+                is_error: true,
+            },
+            Err(error) => Message {
+                text: format!("Couldn't copy the images: {error}"),
+                is_error: true,
+            },
+        };
+        // Nobody is listening any more if the app was closed...
+        let _ = sender.send(message);
+        context.request_repaint();
+    });
+
+    receiver
+}
+
+/// Where to draw which image of the pair (0 or 1).
+fn pair_areas(area: Rect, showing: Showing) -> Vec<(usize, Rect)> {
+    if let Showing::Flip(index) = showing {
+        return vec![(index, area)];
+    }
+
+    let (left, right) = area.split_left_right_at_fraction(0.5);
+
+    vec![
+        (0, left.with_max_x(left.max.x - 4.0)),
+        (1, right.with_min_x(right.min.x + 4.0)),
+    ]
+}
+
+/// Only the pair, on one whole monitor.
+fn show_full_screen(ui: &mut Ui, sorting: &mut Sorting, images: &mut Images) {
+    let Some((file1, file2)) = sorting.session.pair().cloned() else {
+        return;
+    };
+    let paths = [sorting.session.path_of(&file1), sorting.session.path_of(&file2)];
+    let goal = goal_count(sorting);
+
+    show_filled(ui, goal.as_deref(), |ui, area| {
+        for (index, area) in pair_areas(area, sorting.showing) {
+            show_picture(ui, area, &paths[index], &mut sorting.view, images);
+        }
+    });
+}
+
+fn goal_count(sorting: &Sorting) -> Option<String> {
+    let goal = sorting.goal?;
+    let done = goal.done(sorting.session.vote_count());
+    let reached = if goal.reached { " · Goal reached" } else { "" };
+
+    Some(format!("{done} / {}{reached}", goal.target))
+}
+
+/// Fills both monitors. This window takes one, and a second window the other.
+fn show_two_monitors(
+    ui: &mut Ui,
+    sorting: &mut Sorting,
+    images: &mut Images,
+    second_monitor: usize,
+    actions: &mut Vec<Action>,
+) {
+    let Some((file1, file2)) = sorting.session.pair().cloned() else {
+        return;
+    };
+    let (path1, path2) = (sorting.session.path_of(&file1), sorting.session.path_of(&file2));
+    let celebration = sorting.celebration;
+    let goal = goal_count(sorting);
+    let view = &mut sorting.view;
+
+    show_filled(ui, goal.as_deref(), |ui, area| {
+        show_picture(ui, area, &path1, view, images)
+    });
+
+    let second_window = ViewportBuilder::default()
+        .with_title("Image Sorter: second monitor")
+        .with_monitor(second_monitor);
+
+    ui.ctx()
+        .show_viewport_immediate(ViewportId::from_hash_of("second monitor"), second_window, |ui, _| {
+            read_keys(ui, Showing::TwoMonitors, actions);
+            show_filled(ui, goal.as_deref(), |ui, area| {
+                show_picture(ui, area, &path2, view, images)
+            });
+            show_celebration(ui.ctx(), celebration);
+
+            if ui.input(|input| input.viewport().close_requested()) {
+                actions.push(Action::Back);
+            }
+        });
+}
+
+/// Images on black and nothing else, except a dim count of the goal in the corner.
+fn show_filled(ui: &mut Ui, goal: Option<&str>, show_images: impl FnOnce(&mut Ui, Rect)) {
+    egui::CentralPanel::default()
+        .frame(egui::Frame::new().fill(Color32::BLACK))
+        .show(ui, |ui| {
+            let area = ui.available_rect_before_wrap();
+            show_images(ui, area);
+
+            if let Some(goal) = goal {
+                let corner = area.min + vec2(16.0, 16.0);
+                ui.painter().text(
+                    corner,
+                    egui::Align2::LEFT_TOP,
+                    goal,
+                    egui::FontId::proportional(13.0),
+                    Color32::from_white_alpha(110),
+                );
+            }
+        });
+}
+
+/// An image with a row of controls below it.
+fn show_image(
+    ui: &mut Ui,
+    area: Rect,
+    path: &Path,
+    view: &mut View,
+    images: &mut Images,
+    controls: impl FnOnce(&mut Ui),
+) {
+    let (picture_area, below) = area.split_top_bottom_at_y(area.max.y - 64.0);
+
+    show_picture(ui, picture_area, path, view, images);
+
+    ui.scope_builder(UiBuilder::new().max_rect(below), |ui| {
+        ui.vertical_centered(|ui| {
+            ui.add_space(6.0);
+            controls(ui);
+        });
+    });
+}
+
+fn show_picture(ui: &mut Ui, area: Rect, path: &Path, view: &mut View, images: &mut Images) {
+    match images.get(path) {
+        Some(Ok(picture)) => view.show(ui, area, picture),
+        Some(Err(error)) => {
+            let message = format!("Couldn't open this image: {error}");
+            ui.put(area, egui::Label::new(message).sense(Sense::hover()));
+        }
+        None => {
+            ui.put(area, egui::Spinner::new().size(32.0));
+        }
+    }
+}
+
+pub fn primary_button(ui: &mut Ui, text: &str) -> egui::Response {
+    let text = RichText::new(text).color(Color32::WHITE).strong();
+
+    ui.add(Button::new(text).fill(BLUE).min_size(vec2(160.0, 30.0)))
+}
+
+#[cfg(test)]
+mod tests {
+    use egui_kittest::Harness;
+    use egui_kittest::kittest::Queryable;
+
+    use super::*;
+
+    /// The app with a folder of three plain images open.
+    fn open_app() -> (tempfile::TempDir, Harness<'static, App>) {
+        let directory = tempfile::tempdir().unwrap();
+        for (name, color) in [
+            ("a.png", [200, 40, 40]),
+            ("b.png", [40, 160, 60]),
+            ("c.png", [40, 80, 200]),
+        ] {
+            image::RgbImage::from_pixel(320, 200, image::Rgb(color))
+                .save(directory.path().join(name))
+                .unwrap();
+        }
+
+        let store = Store::in_memory();
+        store.register(directory.path().to_str().unwrap()).unwrap();
+        let mut harness = Harness::builder()
+            .with_size(vec2(1200.0, 800.0))
+            .build_eframe(|creation| App::new(&creation.egui_ctx, store, None, None).unwrap());
+
+        let folder = directory.path().file_name().unwrap().to_str().unwrap().to_owned();
+        harness.get_by_label(&folder).click();
+        harness.step();
+        wait_for_images(&mut harness);
+
+        (directory, harness)
+    }
+
+    fn wait_for_images(harness: &mut Harness<App>) {
+        for _ in 0..500 {
+            let app = harness.state_mut();
+            let wanted = sorting(app).wanted();
+
+            if wanted.iter().all(|path| app.images.get(path).is_some()) {
+                harness.step();
+                return;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+        panic!("the images never loaded");
+    }
+
+    fn sorting(app: &App) -> &Sorting {
+        match &app.screen {
+            Screen::Sorting(sorting) => sorting,
+            Screen::Folders(_) => panic!("no folder is open"),
+        }
+    }
+
+    fn press(harness: &mut Harness<App>, key: Key) {
+        harness.key_press(key);
+        harness.step();
+        harness.step();
+    }
+
+    #[test]
+    fn number_keys_vote_and_backspace_takes_it_back() {
+        let (_directory, mut harness) = open_app();
+        let first_pair = sorting(harness.state()).session.pair().cloned();
+
+        press(&mut harness, Key::Num1);
+        assert_eq!(sorting(harness.state()).session.strict.comparisons, 1);
+        assert_ne!(sorting(harness.state()).session.pair().cloned(), first_pair);
+
+        press(&mut harness, Key::Backspace);
+        assert_eq!(sorting(harness.state()).session.pair().cloned(), first_pair);
+    }
+
+    #[test]
+    fn the_button_votes_for_the_image_above_it() {
+        let (_directory, mut harness) = open_app();
+        let (_, file2) = sorting(harness.state()).session.pair().cloned().unwrap();
+
+        harness.get_by_label("This one is better (2)").click();
+        harness.step();
+        harness.step();
+
+        assert_eq!(sorting(harness.state()).session.strict.sorted[0], file2);
+    }
+
+    #[test]
+    fn space_flips_between_the_two_images() {
+        let (_directory, mut harness) = open_app();
+
+        for expected in [Showing::Flip(0), Showing::Flip(1), Showing::Flip(0)] {
+            press(&mut harness, Key::Space);
+            assert_eq!(sorting(harness.state()).showing, expected);
+        }
+
+        press(&mut harness, Key::Escape);
+        assert_eq!(sorting(harness.state()).showing, Showing::SideBySide);
+    }
+
+    #[test]
+    fn votes_are_ignored_while_browsing_the_ranking() {
+        let (_directory, mut harness) = open_app();
+        harness.get_by_label("1. a.png").click();
+        harness.step();
+        harness.step();
+
+        press(&mut harness, Key::Num1);
+        press(&mut harness, Key::ArrowRight);
+
+        let sorting = sorting(harness.state());
+        assert_eq!(sorting.showing, Showing::Browse(1));
+        assert_eq!(sorting.session.strict.comparisons, 0);
+    }
+
+    #[test]
+    fn clicking_a_thumbnail_browses_from_there() {
+        let (_directory, mut harness) = open_app();
+        for _ in 0..500 {
+            harness.step();
+            let app = harness.state_mut();
+            let session = &sorting(app).session;
+            let paths: Vec<PathBuf> = session.files.iter().map(|file| session.path_of(file)).collect();
+            if paths.iter().all(|path| matches!(app.thumbnails.get(path), Some(Ok(_)))) {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(10));
+        }
+
+        click(&mut harness, "2. b.png");
+        assert!(sorting(harness.state()).showing == Showing::Browse(1));
+
+        press(&mut harness, Key::ArrowRight);
+        assert!(sorting(harness.state()).showing == Showing::Browse(2));
+    }
+
+    #[test]
+    fn reaching_a_goal_is_celebrated_and_the_goal_is_kept() {
+        let (_directory, mut harness) = open_app();
+        click(&mut harness, "Set a goal…");
+        let Some(Dialog::Goal { target, .. }) = &mut sorting_mut(harness.state_mut()).dialog else {
+            panic!("the goal dialog didn't open");
+        };
+        *target = 1;
+
+        // The dialog has the keyboard, so this must not vote...
+        press(&mut harness, Key::Num1);
+        assert_eq!(sorting(harness.state()).session.strict.comparisons, 0);
+
+        click(&mut harness, "Start");
+        harness.get_by_label("Goal: 0 / 1");
+        press(&mut harness, Key::Num1);
+
+        harness.get_by_label("Goal reached: 1 rating!");
+        harness.get_by_label("Goal reached: 1 / 1");
+        let app = harness.state();
+        let saved = app.store.goal(&sorting(app).session.folder).unwrap();
+        assert!(saved.unwrap().reached);
+    }
+
+    #[test]
+    fn an_order_can_be_imported_from_another_folder() {
+        let (directory, mut harness) = open_app();
+        let copies = tempfile::tempdir().unwrap();
+        for name in ["a.png", "b.png", "c.png"] {
+            std::fs::copy(directory.path().join(name), copies.path().join(name)).unwrap();
+        }
+        let app = harness.state_mut();
+        let source = app.store.register(copies.path().to_str().unwrap()).unwrap();
+        let mut session = Session::open(&mut app.store, source.clone()).unwrap();
+        while let Some((file1, file2)) = session.pair().cloned() {
+            session.choose(&mut app.store, file1 > file2).unwrap();
+        }
+
+        click(&mut harness, "Import an order…");
+        harness
+            .state_mut()
+            .act(&Context::default(), Action::CompareWith(source))
+            .unwrap();
+        for _ in 0..500 {
+            harness.step();
+            if harness.query_by_label("3 of this folder's 3 images match.").is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        click(&mut harness, "Import");
+
+        let sorting = sorting(harness.state());
+        assert!(sorting.dialog.is_none());
+        assert_eq!(sorting.session.strict.placed(), ["c.png", "b.png", "a.png"]);
+        harness.get_by_label_contains("Matched 3 images");
+    }
+
+    fn click(harness: &mut Harness<App>, label: &str) {
+        harness.get_by_label(label).click();
+        harness.step();
+        harness.step();
+    }
+
+    fn sorting_mut(app: &mut App) -> &mut Sorting {
+        match &mut app.screen {
+            Screen::Sorting(sorting) => sorting,
+            Screen::Folders(_) => panic!("no folder is open"),
+        }
+    }
+
+    #[test]
+    fn f_uses_two_monitors_only_where_there_are_two() {
+        let (_directory, mut harness) = open_app();
+
+        // The test has no window, so it has no monitors either...
+        press(&mut harness, Key::F);
+        assert!(harness.state().is_full_screen);
+        assert_eq!(harness.state().coverage(), Coverage::CurrentMonitor);
+        press(&mut harness, Key::Num1);
+        assert_eq!(sorting(harness.state()).session.strict.comparisons, 1);
+        press(&mut harness, Key::Escape);
+        assert_eq!(harness.state().coverage(), Coverage::Window);
+
+        let app = harness.state_mut();
+        app.monitors = Monitors::new(&[(0, 0), (-1920, 0), (1920, 0)], Some((0, 0)));
+        app.act(&Context::default(), Action::ToggleTwoMonitors).unwrap();
+        assert_eq!(app.coverage(), Coverage::Monitor(0));
+        app.act(&Context::default(), Action::NextSpread).unwrap();
+        assert_eq!(app.coverage(), Coverage::Monitor(2));
+        assert_eq!(app.favorite_spread, Some(Spread { first: 2, second: 1 }));
+    }
+
+    #[test]
+    fn unplugging_a_monitor_goes_back_to_the_window() {
+        let (_directory, mut harness) = open_app();
+        let app = harness.state_mut();
+        app.monitors = Monitors::new(&[(0, 0), (1920, 0)], Some((0, 0)));
+        app.act(&Context::default(), Action::ToggleTwoMonitors).unwrap();
+
+        // The next frame finds no second monitor.
+        harness.step();
+
+        assert_eq!(harness.state().coverage(), Coverage::Window);
+    }
 }

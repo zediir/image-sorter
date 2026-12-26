@@ -1,4 +1,4 @@
-//! Finds the images two folders share. Also compiled into the native app, so it stays free of Laravel.
+//! Finds the images two folders share.
 
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
@@ -40,7 +40,7 @@ impl Progress {
 }
 
 /// Matches by content alone: a shared filename proves nothing (every camera has an `IMG_0001.jpg`),
-/// and `images:copy-top` renames what it copies. Names only decide between identical copies. Only
+/// and "Copy the best" renames what it copies. Names only decide between identical copies. Only
 /// files whose size occurs on both sides are ever read, which can still take a while.
 pub fn between(
     source_dir: &Path,

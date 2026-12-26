@@ -86,6 +86,10 @@ impl View {
             }
         }
 
+        self.draw(ui, area, picture);
+    }
+
+    pub fn draw(&self, ui: &Ui, area: Rect, picture: &mut Picture) {
         // The other image may have another shape, or its area another size, so what the shared view
         // points at can be beyond the edge here.
         let mut shown = *self;

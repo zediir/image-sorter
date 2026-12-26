@@ -30,13 +30,15 @@ if ($Uninstall) {
     foreach ($path in $shortcut, $program) {
         if (Test-Path $path) { Remove-Item $path }
     }
+    $thumbnails = Join-Path $env:LOCALAPPDATA 'Image Sorter\thumbnails'
+    if (Test-Path $thumbnails) { Remove-Item -Recurse $thumbnails }
     if ((Test-Path $directory) -and -not (Get-ChildItem $directory)) { Remove-Item $directory }
     Write-Host "Uninstalled. Your votes are still in $env:APPDATA\Image Sorter"
     return
 }
 
 New-Item -ItemType Directory -Force $directory | Out-Null
-Copy-Item (Join-Path $PSScriptRoot 'target\release\image-sorter-native.exe') $program -Force
+Copy-Item (Join-Path $PSScriptRoot 'target\release\image-sorter.exe') $program -Force
 
 $link = (New-Object -ComObject WScript.Shell).CreateShortcut($shortcut)
 $link.TargetPath = $program

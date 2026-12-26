@@ -1,29 +1,33 @@
 [package]
-name = "image-sorter-rs"
-version = "0.1.0"
+name = "image-sorter"
+version = "1.0.0"
 edition = "2024"
 rust-version = "1.99"
+license = "MIT"
 publish = false
 
-# Keep `app` as the library name when renaming the package.
-[lib]
-name = "app"
-
 [dependencies]
-base64 = "0.23"
 blake3 = "1"
+dirs = "6"
 dunce = "1"
-laravel-rust = { version = "0.6", features = ["database-sqlite"] }
-mimalloc = "3"
-percent-encoding = "2"
+eframe = { version = "0.38", features = ["persistence"] }
+fast_image_resize = { version = "6", features = ["image"] }
+image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"] }
+rfd = "0.18"
+rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
-serde_json = "1"
-tokio = { version = "1", features = ["fs", "io-util", "macros", "time"] }
-tracing = "0.1"
 
-# Line tables keep panic and backtrace locations while making builds faster and binaries smaller.
+[dev-dependencies]
+egui_kittest = { version = "0.38", features = ["eframe"] }
+tempfile = "3"
+
+[target.'cfg(windows)'.build-dependencies]
+winresource = "0.1"
+
 [profile.dev]
 debug = "line-tables-only"
 
+# Decoding images is painfully slow without optimizations.
 [profile.dev.package."*"]
+opt-level = 3
 debug = false

@@ -1,10 +1,10 @@
-//! The SQLite side: the same tables and rules as the web app's `ImageFolder` model, plus `goals`,
-//! which the web app keeps in the browser.
+//! The database. Its tables are those of the web version this app began as, so that its votes could
+//! be taken over.
 
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
-use rusqlite::{Connection, OpenFlags, OptionalExtension, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, params};
 
 use crate::goal::Goal;
 use crate::ranking::Vote;
@@ -12,7 +12,6 @@ use crate::ranking::transfer::Transfer;
 
 const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "gif", "webp", "bmp"];
 
-/// The timestamp format the web app writes.
 const NOW: &str = "strftime('%Y-%m-%dT%H:%M:%f000+00:00', 'now')";
 
 const SCHEMA: &str = "
@@ -86,15 +85,6 @@ impl Store {
         db.execute_batch(SCHEMA)?;
 
         Ok(Store { db })
-    }
-
-    /// Writes a complete copy of the database at `from`, which is only read, to a new file `to`.
-    pub fn copy(from: &Path, to: &Path) -> Result<()> {
-        let source = Connection::open_with_flags(from, OpenFlags::SQLITE_OPEN_READ_ONLY)?;
-
-        source.execute("vacuum into ?1", [to.to_string_lossy()])?;
-
-        Ok(())
     }
 
     pub fn folders(&self) -> Result<Vec<Folder>> {

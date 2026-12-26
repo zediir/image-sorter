@@ -10,25 +10,18 @@ use eframe::egui::{ColorImage, Context, TextureHandle, TextureOptions, Vec2, vec
 use fast_image_resize::{ResizeError, Resizer};
 use image::{DynamicImage, ImageDecoder, ImageReader};
 
-const WORKERS: usize = 4;
-
-/// Images kept decoded, on top of the ones needed right now.
-const SPARE_IMAGES: usize = 6;
-
 /// The largest texture graphics cards are guaranteed to accept.
 const MAX_SIDE: u32 = 8192;
 
 /// Halved copies are made until an image is smaller than this.
 const SMALLEST_COPY: u32 = 512;
 
-/// The image, then smaller and smaller copies of it, each half the size of the one before.
-/// Graphics cards make a mess of shrinking an image a lot by themselves, so the copy nearest to the
-/// size on screen is drawn instead, whatever the size of the monitor or window.
-struct Decoded(Vec<ColorImage>);
-
 pub struct Picture {
     /// In pixels, at full size.
     pub size: Vec2,
+    /// The image, then smaller and smaller copies of it, each half the size of the one before.
+    /// Graphics cards make a mess of shrinking an image a lot by themselves, so the copy nearest to
+    /// the size on screen is drawn instead, whatever the size of the monitor or window.
     copies: Vec<Copy>,
 }
 
@@ -39,6 +32,15 @@ enum Copy {
 }
 
 impl Picture {
+    pub fn new(copies: Vec<ColorImage>) -> Picture {
+        let [width, height] = copies[0].resolution();
+
+        Picture {
+            size: vec2(width as f32, height as f32),
+            copies: copies.into_iter().map(Copy::Pixels).collect(),
+        }
+    }
+
     /// The texture to draw when the image is `width` screen pixels wide.
     pub fn texture(&mut self, context: &Context, width: f32) -> &TextureHandle {
         let nearest = nearest_copy(self.size.x, self.copies.len(), width);
@@ -62,7 +64,10 @@ fn nearest_copy(full_width: f32, copies: usize, width: f32) -> usize {
     halvings.min(copies - 1)
 }
 
-type Loaded = (PathBuf, Result<Decoded, String>);
+/// Reads one image, on a background thread.
+type Load = dyn Fn(&Path) -> Result<Picture, Box<dyn Error>> + Send + Sync;
+
+type Loaded = (PathBuf, Result<Picture, String>);
 
 #[derive(Default)]
 struct Queue {
@@ -75,24 +80,36 @@ pub struct Images {
     queue: Arc<(Mutex<Queue>, Condvar)>,
     loaded: Receiver<Loaded>,
     pictures: HashMap<PathBuf, Result<Picture, String>>,
+    wanted: Vec<PathBuf>,
+    /// How many pictures to keep on top of the wanted ones.
+    spare: usize,
     /// Paths by when they were last wanted, oldest first.
     recent: Vec<PathBuf>,
 }
 
 impl Images {
-    pub fn new(context: &Context) -> Images {
+    /// `load` runs on `workers` threads.
+    pub fn new(
+        context: &Context,
+        workers: usize,
+        spare: usize,
+        load: impl Fn(&Path) -> Result<Picture, Box<dyn Error>> + Send + Sync + 'static,
+    ) -> Images {
         let queue = Arc::new((Mutex::new(Queue::default()), Condvar::new()));
+        let load = Arc::new(load);
         let (sender, loaded) = channel();
 
-        for _ in 0..WORKERS {
-            let (queue, sender, context) = (queue.clone(), sender.clone(), context.clone());
-            std::thread::spawn(move || work(&queue, &sender, &context));
+        for _ in 0..workers {
+            let (queue, load, sender, context) = (queue.clone(), load.clone(), sender.clone(), context.clone());
+            std::thread::spawn(move || work(&queue, &*load, &sender, &context));
         }
 
         Images {
             queue,
             loaded,
             pictures: HashMap::new(),
+            wanted: Vec::new(),
+            spare,
             recent: Vec::new(),
         }
     }
@@ -100,11 +117,17 @@ impl Images {
     /// Says which images are needed, most urgent first. Replaces the previous list, so images
     /// that turned out not to be needed are never decoded.
     pub fn want(&mut self, paths: &[PathBuf]) {
-        self.receive();
+        if self.wanted == paths {
+            return;
+        }
 
-        self.recent.retain(|path| !paths.contains(path));
+        self.receive();
+        self.wanted = paths.to_vec();
+
+        let wanted: HashSet<&PathBuf> = paths.iter().collect();
+        self.recent.retain(|path| !wanted.contains(path));
         self.recent.extend(paths.iter().rev().cloned());
-        let excess = self.recent.len().saturating_sub(paths.len() + SPARE_IMAGES);
+        let excess = self.recent.len().saturating_sub(paths.len() + self.spare);
         for path in self.recent.drain(..excess) {
             self.pictures.remove(&path);
         }
@@ -129,26 +152,18 @@ impl Images {
     }
 
     fn receive(&mut self) {
-        while let Ok((path, decoded)) = self.loaded.try_recv() {
+        while let Ok((path, picture)) = self.loaded.try_recv() {
             self.queue.0.lock().unwrap().loading.remove(&path);
 
             // It may have been dropped from the wanted list while it was being decoded...
             if self.recent.contains(&path) {
-                let picture = decoded.map(|Decoded(copies)| {
-                    let [width, height] = copies[0].resolution();
-
-                    Picture {
-                        size: vec2(width as f32, height as f32),
-                        copies: copies.into_iter().map(Copy::Pixels).collect(),
-                    }
-                });
                 self.pictures.insert(path, picture);
             }
         }
     }
 }
 
-fn work(queue: &(Mutex<Queue>, Condvar), sender: &Sender<Loaded>, context: &Context) {
+fn work(queue: &(Mutex<Queue>, Condvar), load: &Load, sender: &Sender<Loaded>, context: &Context) {
     let (queue, wake) = queue;
 
     loop {
@@ -161,9 +176,9 @@ fn work(queue: &(Mutex<Queue>, Condvar), sender: &Sender<Loaded>, context: &Cont
             path
         };
 
-        let decoded = decode(&path).map_err(|error| error.to_string());
+        let picture = load(&path).map_err(|error| error.to_string());
 
-        if sender.send((path, decoded)).is_err() {
+        if sender.send((path, picture)).is_err() {
             return;
         }
 
@@ -171,17 +186,22 @@ fn work(queue: &(Mutex<Queue>, Condvar), sender: &Sender<Loaded>, context: &Cont
     }
 }
 
-fn decode(path: &Path) -> Result<Decoded, Box<dyn Error>> {
+/// Reads an image the right way up, without alpha if it has none.
+pub fn open(path: &Path) -> Result<DynamicImage, Box<dyn Error>> {
     let mut decoder = ImageReader::open(path)?.with_guessed_format()?.into_decoder()?;
     let orientation = decoder.orientation()?;
     let mut image = DynamicImage::from_decoder(decoder)?;
     image.apply_orientation(orientation);
 
-    let mut image = if image.color().has_alpha() {
+    Ok(if image.color().has_alpha() {
         DynamicImage::from(image.into_rgba8())
     } else {
         DynamicImage::from(image.into_rgb8())
-    };
+    })
+}
+
+pub fn load(path: &Path) -> Result<Picture, Box<dyn Error>> {
+    let mut image = open(path)?;
 
     if let Some(smaller) = shrink(&image, (MAX_SIDE, MAX_SIDE))? {
         image = smaller;
@@ -196,11 +216,11 @@ fn decode(path: &Path) -> Result<Decoded, Box<dyn Error>> {
     }
     copies.push(pixels(image));
 
-    Ok(Decoded(copies))
+    Ok(Picture::new(copies))
 }
 
 /// A copy that fits in `(width, height)`, or `None` if the image already does.
-fn shrink(image: &DynamicImage, (width, height): (u32, u32)) -> Result<Option<DynamicImage>, ResizeError> {
+pub fn shrink(image: &DynamicImage, (width, height): (u32, u32)) -> Result<Option<DynamicImage>, ResizeError> {
     let scale = f64::min(
         f64::from(width) / f64::from(image.width()),
         f64::from(height) / f64::from(image.height()),
@@ -217,7 +237,7 @@ fn shrink(image: &DynamicImage, (width, height): (u32, u32)) -> Result<Option<Dy
     Ok(Some(smaller))
 }
 
-fn pixels(image: DynamicImage) -> ColorImage {
+pub fn pixels(image: DynamicImage) -> ColorImage {
     let size = [image.width() as usize, image.height() as usize];
 
     match image {
@@ -246,9 +266,16 @@ mod tests {
         let path = directory.path().join("wide.png");
         image::RgbImage::new(3001, 1000).save(&path).unwrap();
 
-        let Decoded(copies) = decode(&path).unwrap();
+        let picture = load(&path).unwrap();
 
-        let widths: Vec<usize> = copies.iter().map(|copy| copy.resolution()[0]).collect();
+        let widths: Vec<usize> = picture
+            .copies
+            .iter()
+            .map(|copy| match copy {
+                Copy::Pixels(pixels) => pixels.resolution()[0],
+                Copy::Texture(_) => panic!("nothing was drawn yet"),
+            })
+            .collect();
         assert_eq!(widths, [3001, 1501, 751, 376]);
     }
 }
