@@ -32,6 +32,8 @@ pub struct FolderState {
     pub refinement_file2: Option<String>,
     pub refinement_file1_url: Option<String>,
     pub refinement_file2_url: Option<String>,
+    /// Votes cast in this folder itself, not imported ones: what a rating goal counts.
+    pub vote_count: usize,
 }
 
 /// Lists the folder, runs both rankings over one shared vote fetch, and assembles the state.
@@ -80,6 +82,7 @@ pub async fn current(folder: &ImageFolder) -> laravel::Result<FolderState> {
         placed_filenames,
         refinement_file1,
         refinement_file2,
+        vote_count: votes.iter().filter(|vote| !vote.is_imported).count(),
     })
 }
 

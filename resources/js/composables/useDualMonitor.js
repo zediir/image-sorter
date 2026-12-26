@@ -18,8 +18,22 @@ import { onMounted, onUnmounted, ref, watch } from 'vue';
  * @param {() => void} deps.onControllerEnterFullscreen
  * @param {() => void} [deps.onExit] - called when exitDualMode() runs, so the
  *   caller can reset anything of its own (e.g. its fullscreen overlay)
+ * @param {() => object|null} deps.currentGoal - controller-side: the rating
+ *   goal as the display window should show it
+ * @param {(message: {goal: object|null, celebrate: boolean}) => void} deps.onGoal -
+ *   display-side: the controller sent its rating goal
  */
-export function useDualMonitor({ folder, state, choose, setFullscreen, onImageLoaded, onControllerEnterFullscreen, onExit }) {
+export function useDualMonitor({
+    folder,
+    state,
+    choose,
+    setFullscreen,
+    onImageLoaded,
+    onControllerEnterFullscreen,
+    onExit,
+    currentGoal,
+    onGoal,
+}) {
     const isDisplayWindow = new URLSearchParams(window.location.search).get('monitor') === '2';
 
     // Controller-side only: whether the single-file1-card dual-monitor layout
@@ -96,6 +110,14 @@ export function useDualMonitor({ folder, state, choose, setFullscreen, onImageLo
         });
     }
 
+    // Controller-side only — separate from 'state', whose fields the display
+    // window copies wholesale into its own state. `celebrate` is true only for
+    // the one message sent as the goal is reached, so a display window that
+    // opens or refreshes afterwards doesn't replay the banner.
+    function broadcastGoal(celebrate = false) {
+        channel?.postMessage({ type: 'goal', goal: currentGoal(), celebrate });
+    }
+
     // Display-window-only: fires when this window's own file2 <img> finishes
     // loading (or fails to) — tells the controller so it can unblock voting.
     function handleDisplayImageLoad() {
@@ -107,6 +129,8 @@ export function useDualMonitor({ folder, state, choose, setFullscreen, onImageLo
         if (isDisplayWindow) {
             if (msg.type === 'state') {
                 Object.assign(state, msg);
+            } else if (msg.type === 'goal') {
+                onGoal(msg);
             } else if (msg.type === 'ping') {
                 // The controller just reloaded and is checking whether the
                 // dual mode it remembers from sessionStorage is still
@@ -131,6 +155,7 @@ export function useDualMonitor({ folder, state, choose, setFullscreen, onImageLo
             dualModeActive.value = true;
             displayWindowConnected.value = true;
             broadcastState();
+            broadcastGoal();
         } else if (msg.type === 'choose') {
             clearTimeout(pingTimeout);
             dualModeActive.value = true;
@@ -151,6 +176,7 @@ export function useDualMonitor({ folder, state, choose, setFullscreen, onImageLo
             clearTimeout(pingTimeout);
             displayWindowConnected.value = true;
             broadcastState();
+            broadcastGoal();
         } else if (msg.type === 'fullscreen') {
             setFullscreen(msg.entering);
             if (msg.entering) {
@@ -246,6 +272,7 @@ export function useDualMonitor({ folder, state, choose, setFullscreen, onImageLo
         displayImageReady,
         channel,
         broadcastState,
+        broadcastGoal,
         handleDisplayImageLoad,
         openDisplayWindow,
         resumeDualMode,

@@ -329,3 +329,19 @@ async fn the_command_refuses_bad_arguments(app: Application) {
         .assert_exit_code(1)
         .assert_error_output_contains("same folder");
 }
+
+#[laravel::test]
+async fn imported_votes_are_left_out_of_the_vote_count(app: Application) {
+    let (source_dir, target_dir) = (TempDir::new("import-src"), TempDir::new("import-dst"));
+    put_distinct(&source_dir, &["a.jpg", "b.jpg", "c.jpg"]);
+    put_distinct(&target_dir, &["a.jpg", "b.jpg", "c.jpg"]);
+    let (source, target) = (make_folder(&source_dir).await, make_folder(&target_dir).await);
+    fully_sort(&app, &source).await;
+    store_vote(&target, "b.jpg", "a.jpg", true).await;
+
+    let merged = import(&app, &target, &source, true).await;
+    merged.assert_ok();
+
+    assert!(vote_count(&target).await > 1);
+    assert_eq!(body(&merged)["voteCount"], 1);
+}

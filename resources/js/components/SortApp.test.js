@@ -32,6 +32,7 @@ function baseState(overrides = {}) {
         refinementFile2: null,
         refinementFile1Url: null,
         refinementFile2Url: null,
+        voteCount: 3,
         ...overrides,
     };
 }
@@ -1280,5 +1281,150 @@ describe('SortApp order import', () => {
 
         expect(axios.post).not.toHaveBeenCalled();
         select.remove();
+    });
+});
+
+describe('SortApp rating goal', () => {
+    const GOAL_KEY = 'image-sorter-goal-42';
+
+    function saveGoal(goal) {
+        localStorage.setItem(GOAL_KEY, JSON.stringify(goal));
+    }
+
+    function press(key) {
+        document.dispatchEvent(new KeyboardEvent('keydown', { key }));
+    }
+
+    function openProbe(received = []) {
+        const probe = new BroadcastChannel('image-sorter-folder-42');
+        probe.addEventListener('message', (e) => received.push(e.data));
+
+        return probe;
+    }
+
+    afterEach(() => {
+        window.history.pushState({}, '', '/');
+        localStorage.clear();
+        sessionStorage.clear();
+    });
+
+    it('counts votes from when the goal is set, and congratulates once it is reached', async () => {
+        const wrapper = mountApp();
+        await loadAllImages(wrapper);
+        await wrapper.findAll('button').find((b) => b.text() === 'Set a goal').trigger('click');
+        await wrapper.get('#rating-goal').setValue(1);
+        await wrapper.get('[data-testid="goal-control"] form').trigger('submit');
+        expect(wrapper.get('[data-testid="goal-control"]').text()).toContain('0 / 1');
+
+        axios.post.mockResolvedValueOnce({ data: baseState({ voteCount: 4 }) });
+        press('1');
+        await flushPromises();
+
+        expect(wrapper.get('[data-testid="goal-control"]').text()).toContain('1 / 1');
+        expect(wrapper.get('[data-testid="goal-banner"]').text()).toContain('Goal reached: 1 rating!');
+    });
+
+    it.each(['1', '2', ' '])('still votes with "%s" in the preview while the banner is showing', async (key) => {
+        saveGoal({ target: 1, baseline: 3, reached: false });
+        axios.post.mockResolvedValue({ data: baseState({ voteCount: 4 }) });
+        const wrapper = mountApp();
+        await loadAllImages(wrapper);
+        await wrapper.get('img').trigger('click');
+        await loadAllImages(wrapper);
+        press('1');
+        await flushPromises();
+        await loadAllImages(wrapper);
+
+        expect(wrapper.find('[data-testid="ranking-slideshow"]').exists()).toBe(true);
+        expect(wrapper.find('[data-testid="goal-banner"]').exists()).toBe(true);
+        expect(wrapper.get('[data-testid="goal-progress"]').text()).toContain('1 / 1');
+        press(key);
+        await flushPromises();
+
+        expect(axios.post).toHaveBeenCalledTimes(2);
+    });
+
+    it('still congratulates when the vote that reaches the goal finishes the sort', async () => {
+        saveGoal({ target: 1, baseline: 3, reached: false });
+        axios.post.mockResolvedValueOnce({
+            data: baseState({ exitSorting: false, file1: null, file2: null, voteCount: 4 }),
+        });
+        const wrapper = mountApp();
+        await loadAllImages(wrapper);
+        await wrapper.get('img').trigger('click');
+        press('1');
+        await flushPromises();
+
+        expect(wrapper.find('[data-testid="ranking-slideshow"]').exists()).toBe(false);
+        expect(wrapper.find('[data-testid="goal-banner"]').exists()).toBe(true);
+    });
+
+    it('does not count an imported order', async () => {
+        saveGoal({ target: 1, baseline: 3, reached: false });
+        const wrapper = mountApp();
+
+        wrapper.findComponent({ name: 'OrderImport' }).vm.$emit('imported', baseState({ comparisons: 50 }));
+        await flushPromises();
+
+        expect(wrapper.get('[data-testid="goal-control"]').text()).toContain('0 / 1');
+        expect(wrapper.find('[data-testid="goal-banner"]').exists()).toBe(false);
+    });
+
+    it('shows progress only over the full-screen views', async () => {
+        saveGoal({ target: 10, baseline: 1, reached: false });
+        const wrapper = mountApp();
+        expect(wrapper.find('[data-testid="goal-progress"]').exists()).toBe(false);
+
+        const probe = openProbe();
+        probe.postMessage({ type: 'request-state' });
+        await channelTick();
+        await wrapper.get('img').trigger('click');
+
+        expect(wrapper.find('[data-testid="controller-fullscreen"]').exists()).toBe(true);
+        expect(wrapper.get('[data-testid="goal-progress"]').text()).toBe('2 / 10');
+        probe.close();
+    });
+
+    it('tells the display window to congratulate only as the goal is reached, not when it opens later', async () => {
+        saveGoal({ target: 1, baseline: 3, reached: false });
+        axios.post.mockResolvedValueOnce({ data: baseState({ voteCount: 4 }) });
+        const wrapper = mountApp();
+        await loadAllImages(wrapper);
+        const received = [];
+        const probe = openProbe(received);
+        press('1');
+        await flushPromises();
+        await channelTick();
+        const goal = { target: 1, done: 1, reached: true };
+        expect(received).toContainEqual({ type: 'goal', goal, celebrate: true });
+
+        received.length = 0;
+        probe.postMessage({ type: 'request-state' });
+        await channelTick();
+
+        expect(received.filter((message) => message.type === 'goal')).toEqual([{ type: 'goal', goal, celebrate: false }]);
+        probe.close();
+    });
+
+    it('shows the controller\'s goal and banner on the display window, ignoring its own storage', async () => {
+        saveGoal({ target: 5, baseline: 0, reached: false });
+        window.history.pushState({}, '', '/?monitor=2');
+        const wrapper = mountApp();
+        const probe = openProbe();
+        expect(wrapper.find('[data-testid="goal-progress"]').exists()).toBe(false);
+
+        probe.postMessage({ type: 'goal', goal: { target: 10, done: 9, reached: false }, celebrate: false });
+        await channelTick();
+        expect(wrapper.get('[data-testid="goal-progress"]').text()).toBe('9 / 10');
+        expect(wrapper.find('[data-testid="goal-banner"]').exists()).toBe(false);
+
+        probe.postMessage({ type: 'goal', goal: { target: 10, done: 10, reached: true }, celebrate: true });
+        await channelTick();
+        expect(wrapper.get('[data-testid="goal-banner"]').text()).toContain('10 ratings');
+
+        probe.postMessage({ type: 'goal', goal: null, celebrate: false });
+        await channelTick();
+        expect(wrapper.find('[data-testid="goal-progress"]').exists()).toBe(false);
+        probe.close();
     });
 });

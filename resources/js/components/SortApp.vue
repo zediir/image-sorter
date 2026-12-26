@@ -2,11 +2,14 @@
 import { computed, onMounted, onUnmounted, reactive, ref, watch } from 'vue';
 import axios from 'axios';
 import ImageCompareCard from './ImageCompareCard.vue';
+import GoalControl from './GoalControl.vue';
+import GoalOverlay from './GoalOverlay.vue';
 import OrderImport from './OrderImport.vue';
 import RankingSlideshow from './RankingSlideshow.vue';
 import { useFullscreen } from '../composables/useFullscreen';
 import { useDualMonitor } from '../composables/useDualMonitor';
 import { useComparisonPreview } from '../composables/useComparisonPreview';
+import { useRatingGoal } from '../composables/useRatingGoal';
 
 const props = defineProps({
     initialState: { type: Object, required: true },
@@ -74,6 +77,7 @@ const {
     displayImageReady,
     channel,
     broadcastState,
+    broadcastGoal,
     handleDisplayImageLoad,
     openDisplayWindow,
     resumeDualMode,
@@ -95,7 +99,19 @@ const {
     onExit: () => {
         controllerFullscreen.value = false;
     },
+    currentGoal: () => goal.value,
+    onGoal: (message) => receiveGoal(message),
 });
+
+const {
+    goal,
+    celebratedTarget,
+    startGoal,
+    changeTarget,
+    clearGoal,
+    updateGoal,
+    receiveGoal,
+} = useRatingGoal({ folder: props.folder, state, isDisplayWindow, broadcastGoal });
 
 // Toggles fullscreen on this window and, if it's the controller *entering*
 // fullscreen, also switches to the big single-image view (pointless to be
@@ -187,6 +203,7 @@ function applyState(data) {
     Object.assign(state, data);
     broadcastState();
     notifyVoteApplied();
+    updateGoal();
 }
 
 async function withRequest(request) {
@@ -315,6 +332,7 @@ onUnmounted(() => {
             </div>
         </template>
         <p v-else class="text-2xl font-semibold">Waiting for the next pair…</p>
+        <GoalOverlay :goal="goal" :celebrated-target="celebratedTarget" show-progress />
     </div>
     <div v-else class="mx-auto flex max-w-[1800px] flex-col gap-8 px-6 py-10 text-white">
         <div>
@@ -371,6 +389,16 @@ onUnmounted(() => {
                 </button>
             </div>
         </header>
+
+        <GoalControl
+            :goal="goal"
+            :sorting-done="!state.exitSorting"
+            :can-refine="Boolean(state.refinementFile1)"
+            :refining="refiningRatings"
+            @start="startGoal"
+            @change="changeTarget"
+            @clear="clearGoal"
+        />
 
         <p v-if="error" role="alert" class="rounded bg-red-900/60 px-4 py-2 text-sm">
             {{ error }}
@@ -497,6 +525,14 @@ onUnmounted(() => {
                 <span class="h-16 w-16 animate-spin rounded-full border-4 border-white/30 border-t-white"></span>
             </div>
         </div>
+
+        <!-- Beside the full-screen views rather than inside them, so the
+             banner survives the preview remounting (or closing) after a vote. -->
+        <GoalOverlay
+            :goal="goal"
+            :celebrated-target="celebratedTarget"
+            :show-progress="previewIndex !== null || controllerFullscreen"
+        />
 
         <section>
             <div class="mb-2 flex flex-wrap items-center justify-between gap-2">

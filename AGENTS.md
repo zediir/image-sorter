@@ -90,7 +90,7 @@ the previous call, cached under `lastSort:{id}`. It is deliberately not shown in
 Fields: `file1`, `file2`, `file1Url`, `file2Url`, `exitSorting` (true = a comparison is
 pending), `totalSorted`, `comparisons`, `currentBestCase`, `remaining`, `sorted`,
 `sortedUrls`, `eloRanked`, `eloRankedUrls`, `placedFilenames`, `refinementFile1/2`,
-`refinementFile1Url/2Url`.
+`refinementFile1Url/2Url`, `voteCount` (votes cast in this folder, leaving out imported ones).
 
 Votes are guarded: the submitted pair must equal the currently pending pair (or the
 suggested refinement pair). Otherwise the fresh state comes back with `409`, which the
@@ -192,7 +192,7 @@ reacts to a `keydown` dispatched by a later one. `SortApp.test.js` and
 variable and call `.unmount()` on it in `afterEach` — copy this pattern for any new
 component that binds to `document`/`window` rather than its own root element.
 
-**`sessionStorage` and `BroadcastChannel` are also shared jsdom globals across the
+**`localStorage`, `sessionStorage` and `BroadcastChannel` are also shared jsdom globals across the
 whole test file**, the same category of gotcha as the `document` listener one above.
 `SortApp.test.js`'s dual-monitor mode tests clear `sessionStorage` in `afterEach` so
 one test's persisted dual-mode state can't leak into the next test's fresh mount.
@@ -236,6 +236,13 @@ hooks share that instance's lifecycle:
   "Dual-monitor mode" below: controller/display-window roles, `sessionStorage`
   persistence across a refresh, the ping/pong liveness check, and relaying
   votes/state/fullscreen requests between the two windows.
+- **`useRatingGoal.js`** — the per-folder rating goal: progress is `state.voteCount` minus the
+  count when the goal was set. `localStorage` (`image-sorter-goal-{folder.id}`) keeps
+  `{target, baseline, reached}` until the goal is cleared. `applyState()` calls
+  `updateGoal()`, which re-reads storage (another tab may have changed the goal), lowers the
+  baseline if older votes were cancelled, and celebrates at most once per goal: `reached` is
+  saved first and never unset. A page load never lowers the baseline, because a page restored
+  from the browser cache can carry an outdated `voteCount`.
 - **`useComparisonPreview.js`** — the Strict/Rating ranking toggle, the full-ranking
   slideshow, and the comparison-preview overlay, including the "slot 1 must look
   different" swap logic described below.
@@ -301,6 +308,14 @@ composable (`handleKeydown`, `requestBothFullscreen`).
   counts for the chosen one, and imports; a `409` with `needsMerge` becomes the merge
   question. Emits `imported` (the new state, passed to `applyState()`) and `busy` (which
   drives `SortApp`'s `loading`, so no vote is cast mid-import).
+- **`GoalControl.vue`** — set, change, or clear the rating goal on the sort page. "Change"
+  keeps the progress; "Another N" and "New goal" (once reached) count from now. Its field
+  blurs on submit, since the `1`/`2` hotkeys are ignored while an input has focus.
+- **`GoalOverlay.vue`** — the "Goal reached" banner in every view, plus a dim progress label
+  in the full-screen ones (comparison preview, controller fullscreen, display window).
+  `SortApp` renders it beside those views, above their `z-50`, so it survives the preview's
+  remount after each vote. It must stay `pointer-events-none`, with nothing focusable and no
+  key listener, so it never gets in the way of voting.
 - **`ImageCompareCard.vue`** — one image (click emits `preview`) + a "This one is
   better" button (emits `select`; shows a `(1)`/`(2)` hint if a `hotkey` prop is
   passed — purely a label, the actual key handling lives in `SortApp`). Image capped
@@ -401,6 +416,11 @@ voting/preview/keydown handling.
   positional rather than "which image is this" — `1` always means file1 (shown on the
   controller), `2` always means file2 (shown on the display window), regardless of
   which of the two windows currently has OS focus.
+- **The rating goal** travels in its own message, `{ type: 'goal', goal: {target, done,
+  reached} | null, celebrate }`, sent after every applied state or goal change and in reply to
+  `request-state`/`pong`. The display window only shows it and never reads the stored goal.
+  `celebrate` is true only as the goal is reached, so a display window opened later doesn't
+  replay the banner.
 - **`dualModeActive`** (controller-only) flips to `true` the moment a `request-state`
   or `choose` message arrives (i.e., some display window is known to exist), which
   hides the controller's own redundant file2 card in favor of a single enlarged file1

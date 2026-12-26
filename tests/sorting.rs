@@ -484,3 +484,36 @@ async fn a_new_file_does_not_disturb_an_already_sorted_folder(app: Application) 
         ]
     );
 }
+
+#[laravel::test]
+async fn the_vote_count_follows_votes_and_cancels_but_not_conflicts(app: Application) {
+    let (dir, other) = (TempDir::new("image-sorter-test"), TempDir::new("image-sorter-test"));
+    dir.put_images(&["a.jpg", "b.jpg", "c.jpg"]);
+    let (folder, other_folder) = (make_folder(&dir).await, make_folder(&other).await);
+    store_vote(&other_folder, "a.jpg", "b.jpg", true).await;
+    assert_eq!(page_state(&app, &folder).await["voteCount"], 0);
+
+    vote(&app, &folder, "b.jpg", "a.jpg", false).await.assert_ok();
+    vote(&app, &folder, "b.jpg", "a.jpg", false).await.assert_status(409);
+    assert_eq!(page_state(&app, &folder).await["voteCount"], 1);
+
+    app.post(format!("/folders/{}/cancel", folder.id)).await.assert_ok();
+    assert_eq!(page_state(&app, &folder).await["voteCount"], 0);
+}
+
+#[laravel::test]
+async fn a_refinement_vote_raises_the_vote_count(app: Application) {
+    let dir = TempDir::new("image-sorter-test");
+    dir.put_images(&["a.jpg", "b.jpg", "c.jpg", "d.jpg"]);
+    let folder = make_folder(&dir).await;
+    fully_sort(&app, &folder).await;
+
+    let state = page_state(&app, &folder).await;
+    let before = state["voteCount"].as_u64().unwrap();
+    app.post(format!("/folders/{}/refine-order", folder.id))
+        .json(json!({ "file1": state["refinementFile1"], "file2": state["refinementFile2"], "isGreater": true }))
+        .await
+        .assert_ok();
+
+    assert_eq!(page_state(&app, &folder).await["voteCount"], before + 1);
+}
