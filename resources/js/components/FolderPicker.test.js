@@ -11,7 +11,7 @@ vi.mock('axios', () => ({
 
 const FOLDERS = [
     { id: 1, label: 'images', path: 'C:\\project\\storage\\app\\public\\images' },
-    { id: 2, label: 'wallpapers', path: 'C:\\Users\\zediir\\Pictures\\wallpapers' },
+    { id: 2, label: 'wallpapers', path: 'C:\\Users\\you\\Pictures\\wallpapers' },
 ];
 
 function mountPicker(folders = FOLDERS) {

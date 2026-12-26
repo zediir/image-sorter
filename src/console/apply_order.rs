@@ -123,7 +123,7 @@ async fn run_with_progress(
         tokio::select! {
             outcome = &mut import => break outcome?,
             () = tokio::time::sleep(Duration::from_millis(100)) => {
-                let percent = order_import::percent_compared(target.id, source.id).unwrap_or(shown).max(shown);
+                let percent = order_import::percent_compared(target, source.id).unwrap_or(shown).max(shown);
                 progress.advance(percent - shown);
                 shown = percent;
             }

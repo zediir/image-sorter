@@ -1,9 +1,7 @@
 # image-sorter (Laravel for Rust)
 
-A personal app for ranking images by repeatedly asking "which of these two is better". A
-port of the PHP/Laravel `image-sorter` app to Laravel for Rust (`laravel-rust` 0.6.x,
-beta), with the same Vue 3 frontend, the same routes and JSON, and the same algorithms
-(the port was checked to produce identical state JSON against the PHP app on real data).
+A personal app for ranking images by repeatedly asking "which of these two is better".
+Built with Laravel for Rust (`laravel-rust` 0.6.x, beta) and a Vue 3 frontend.
 
 You register one or more **folders** by absolute filesystem path, anywhere on disk. Every
 comparison, vote, and ranking is scoped per folder. Single-user, no auth: a local tool (see
@@ -38,12 +36,7 @@ cargo test                      # Rust tests
 npm test                        # Vitest
 laravel images:copy-top {count} {from} {to} [--order=rating|strict]
 laravel images:apply-order {from} {to} [--order=strict|rating] [--merge]
-laravel images:import-php {path-to-php-database.sqlite}
 ```
-
-`images:import-php` copies folders, discovery order, and votes from the PHP app's
-database, keeping ids (discovery order and the Elo replay both depend on them). It refuses
-to import into a database that already has folders; run `laravel migrate:fresh` first.
 
 ## Routes (`src/routes/web.rs`)
 
@@ -62,7 +55,7 @@ to import into a database that already has folders; run `laravel migrate:fresh` 
 | GET | `/folders/{image_folder}/image/{filename}` | `images::show`: stream a file |
 
 `{image_folder}` is route model binding to `ImageFolder` (the parameter must be named after
-the model in snake case). The URLs match the PHP app, so the Vue code is unchanged. All
+the model in snake case). All
 routes are in the `web` group, so POSTs need CSRF. Both views render
 `<meta name="csrf-token" content="{{ csrf_token() }}">`, and `resources/js/bootstrap.js`
 sends it as `X-CSRF-TOKEN`. Axios's default `Accept` header makes validation failures come

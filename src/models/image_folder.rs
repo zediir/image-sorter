@@ -43,8 +43,8 @@ impl ImageFolder {
         Ok(folders.into_iter().find(|folder| same_path(&folder.path, path)))
     }
 
-    /// Canonicalizes a user-typed path the way PHP's `realpath()` did, so `C:\foo`, `C:/foo`,
-    /// and `C:\foo\` all name the same folder. `None` if it doesn't exist or isn't a directory.
+    /// Canonicalizes a user-typed path, so `C:\foo`, `C:/foo`, and `C:\foo\` all name the same
+    /// folder. `None` if it doesn't exist or isn't a directory.
     pub fn canonical_dir(path: &str) -> Option<String> {
         let canonical = dunce::canonicalize(path).ok()?;
 

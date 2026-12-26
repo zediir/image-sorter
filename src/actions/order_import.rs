@@ -10,9 +10,10 @@ use crate::ranking::transfer::{self, Knowledge, Transfer};
 
 const CHUNK: usize = 1_000;
 
-type Comparisons = HashMap<(i64, i64), Arc<Progress>>;
+type Comparisons = HashMap<(String, i64), Arc<Progress>>;
 
-/// Comparisons under way, by target and source folder id...
+/// Comparisons under way, by target path (ids repeat across the databases of parallel tests) and
+/// source folder id...
 static COMPARISONS: LazyLock<Mutex<Comparisons>> = LazyLock::new(Mutex::default);
 
 /// Which of the source's rankings fills in the pairs it never voted on.
@@ -58,11 +59,11 @@ pub enum Outcome {
 }
 
 /// How far the comparison of these two folders has come, if one is under way.
-pub fn percent_compared(target_id: i64, source_id: i64) -> Option<u64> {
+pub fn percent_compared(target: &ImageFolder, source_id: i64) -> Option<u64> {
     COMPARISONS
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
-        .get(&(target_id, source_id))?
+        .get(&(target.path.clone(), source_id))?
         .percent()
 }
 
@@ -115,7 +116,7 @@ pub async fn run(
 async fn match_folders(target: &ImageFolder, source: &ImageFolder) -> laravel::Result<(Preview, Matches)> {
     let source_files = source.list_image_filenames().await?;
     let target_files = target.list_image_filenames().await?;
-    let comparison = Comparison::start(target.id, source.id);
+    let comparison = Comparison::start(target, source);
     let progress = comparison.progress.clone();
     let matches = image_matching::between(source, &source_files, target, &target_files, progress).await?;
     drop(comparison);
@@ -136,19 +137,19 @@ async fn match_folders(target: &ImageFolder, source: &ImageFolder) -> laravel::R
 
 /// Lists a comparison in `COMPARISONS` for as long as it runs, even if the request is dropped.
 struct Comparison {
-    key: (i64, i64),
+    key: (String, i64),
     progress: Arc<Progress>,
 }
 
 impl Comparison {
-    fn start(target_id: i64, source_id: i64) -> Self {
-        let key = (target_id, source_id);
+    fn start(target: &ImageFolder, source: &ImageFolder) -> Self {
+        let key = (target.path.clone(), source.id);
         let progress = Arc::new(Progress::default());
 
         COMPARISONS
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
-            .insert(key, progress.clone());
+            .insert(key.clone(), progress.clone());
 
         Self { key, progress }
     }

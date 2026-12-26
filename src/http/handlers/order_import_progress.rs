@@ -12,6 +12,6 @@ pub async fn show(image_folder: ImageFolder, request: Request) -> laravel::Resul
         .or_abort(404)?;
 
     Ok(Json(
-        json!({ "percent": order_import::percent_compared(image_folder.id, source_id) }),
+        json!({ "percent": order_import::percent_compared(&image_folder, source_id) }),
     ))
 }
