@@ -205,6 +205,24 @@ define at all) before dispatching the `f`/`F` keydown, and `delete` it again
 afterward since it's a real property on a shared jsdom node that would otherwise leak
 into later tests.
 
+## Native prototype (`native/`)
+
+An experimental desktop version built with egui, as its own Cargo workspace: run cargo from inside
+`native/`. The web app doesn't depend on it, and neither CI nor the root `cargo test` covers it.
+
+- It compiles the web app's `src/ranking/` directly (`#[path]` in `main.rs`), so keep that module
+  free of Laravel types. `store.rs` repeats the `ImageFolder` rules on the same tables with
+  rusqlite; a change to those rules or a migration has to be made in both.
+- `native/install.ps1` builds it and installs it for the current user, or updates it when run again.
+- On first start it copies `storage/app/database.sqlite` to `%APPDATA%\Image Sorter\data\votes.sqlite`
+  and only uses the copy. Votes aren't synced between the two. `cargo run` uses the same file as the
+  installed app; give another database path as the first argument to leave it alone.
+- `app.rs` draws the windows and turns clicks and keys into `Action`s, which `App::act` applies.
+  `session.rs` is one open folder, `images.rs` loads images on threads, `view.rs` is zoom and pan.
+- `Session::possible_next_pairs` works out the pair that would follow each answer, so both are
+  loaded before the user votes.
+- Not built yet: rating goals, importing an order, and the two `images:*` commands.
+
 ## Known limitations (current, not bugs to "fix" reflexively)
 
 - No auth or rate limiting. `POST /folders` registers, and the image route streams from,
