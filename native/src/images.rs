@@ -18,47 +18,48 @@ const SPARE_IMAGES: usize = 6;
 /// The largest texture graphics cards are guaranteed to accept.
 const MAX_SIDE: u32 = 8192;
 
-/// Images are shrunk to this for normal viewing: graphics cards make a mess of shrinking a large
-/// image by themselves. The full image is only sent to the card when it's zoomed into.
-const FITTED_SIZE: (u32, u32) = (3840, 2160);
+/// Halved copies are made until an image is smaller than this.
+const SMALLEST_COPY: u32 = 512;
 
-struct Decoded {
-    fitted: ColorImage,
-    /// `None` when `fitted` already is the full image.
-    full: Option<ColorImage>,
-}
+/// The image, then smaller and smaller copies of it, each half the size of the one before.
+/// Graphics cards make a mess of shrinking an image a lot by themselves, so the copy nearest to the
+/// size on screen is drawn instead, whatever the size of the monitor or window.
+struct Decoded(Vec<ColorImage>);
 
 pub struct Picture {
     /// In pixels, at full size.
     pub size: Vec2,
-    fitted: TextureHandle,
-    full: Option<Full>,
+    copies: Vec<Copy>,
 }
 
-enum Full {
+/// Only sent to the graphics card once it's drawn.
+enum Copy {
     Pixels(ColorImage),
     Texture(TextureHandle),
 }
 
 impl Picture {
-    /// The texture to draw when each image pixel covers `scale` screen pixels.
-    pub fn texture(&mut self, context: &Context, scale: f32) -> &TextureHandle {
-        let is_fitted_enough = self.size.x * scale <= self.fitted.resolution_vec2().x * 1.05;
+    /// The texture to draw when the image is `width` screen pixels wide.
+    pub fn texture(&mut self, context: &Context, width: f32) -> &TextureHandle {
+        let nearest = nearest_copy(self.size.x, self.copies.len(), width);
+        let copy = &mut self.copies[nearest];
 
-        if is_fitted_enough || self.full.is_none() {
-            return &self.fitted;
+        if let Copy::Pixels(pixels) = copy {
+            *copy = Copy::Texture(context.load_texture("image", std::mem::take(pixels), TextureOptions::LINEAR));
         }
 
-        if let Some(Full::Pixels(pixels)) = &mut self.full {
-            let texture = context.load_texture("full", std::mem::take(pixels), TextureOptions::LINEAR);
-            self.full = Some(Full::Texture(texture));
-        }
-
-        match &self.full {
-            Some(Full::Texture(texture)) => texture,
-            _ => &self.fitted,
+        match copy {
+            Copy::Texture(texture) => texture,
+            Copy::Pixels(_) => unreachable!("it was just uploaded"),
         }
     }
+}
+
+/// The smallest copy that still has a pixel for every pixel on screen.
+fn nearest_copy(full_width: f32, copies: usize, width: f32) -> usize {
+    let halvings = (full_width / width.max(1.0)).log2().floor().max(0.0) as usize;
+
+    halvings.min(copies - 1)
 }
 
 type Loaded = (PathBuf, Result<Decoded, String>);
@@ -71,7 +72,6 @@ struct Queue {
 }
 
 pub struct Images {
-    context: Context,
     queue: Arc<(Mutex<Queue>, Condvar)>,
     loaded: Receiver<Loaded>,
     pictures: HashMap<PathBuf, Result<Picture, String>>,
@@ -90,7 +90,6 @@ impl Images {
         }
 
         Images {
-            context: context.clone(),
             queue,
             loaded,
             pictures: HashMap::new(),
@@ -135,21 +134,16 @@ impl Images {
 
             // It may have been dropped from the wanted list while it was being decoded...
             if self.recent.contains(&path) {
-                let picture = decoded.map(|decoded| self.upload(decoded));
+                let picture = decoded.map(|Decoded(copies)| {
+                    let [width, height] = copies[0].resolution();
+
+                    Picture {
+                        size: vec2(width as f32, height as f32),
+                        copies: copies.into_iter().map(Copy::Pixels).collect(),
+                    }
+                });
                 self.pictures.insert(path, picture);
             }
-        }
-    }
-
-    fn upload(&self, decoded: Decoded) -> Picture {
-        let [width, height] = decoded.full.as_ref().unwrap_or(&decoded.fitted).resolution();
-
-        Picture {
-            size: vec2(width as f32, height as f32),
-            fitted: self
-                .context
-                .load_texture("fitted", decoded.fitted, TextureOptions::LINEAR),
-            full: decoded.full.map(Full::Pixels),
         }
     }
 }
@@ -193,16 +187,16 @@ fn decode(path: &Path) -> Result<Decoded, Box<dyn Error>> {
         image = smaller;
     }
 
-    Ok(match shrink(&image, FITTED_SIZE)? {
-        Some(fitted) => Decoded {
-            fitted: pixels(fitted),
-            full: Some(pixels(image)),
-        },
-        None => Decoded {
-            fitted: pixels(image),
-            full: None,
-        },
-    })
+    let mut copies = Vec::new();
+
+    while image.width().max(image.height()) > SMALLEST_COPY {
+        let half = (image.width().div_ceil(2), image.height().div_ceil(2));
+        let Some(smaller) = shrink(&image, half)? else { break };
+        copies.push(pixels(std::mem::replace(&mut image, smaller)));
+    }
+    copies.push(pixels(image));
+
+    Ok(Decoded(copies))
 }
 
 /// A copy that fits in `(width, height)`, or `None` if the image already does.
@@ -229,5 +223,32 @@ fn pixels(image: DynamicImage) -> ColorImage {
     match image {
         DynamicImage::ImageRgb8(image) => ColorImage::from_rgb(size, image.as_raw()),
         image => ColorImage::from_rgba_unmultiplied(size, image.into_rgba8().as_raw()),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_copy_drawn_is_never_smaller_than_the_image_on_screen() {
+        assert_eq!(nearest_copy(4000.0, 4, 8000.0), 0);
+        assert_eq!(nearest_copy(4000.0, 4, 4000.0), 0);
+        assert_eq!(nearest_copy(4000.0, 4, 2001.0), 0);
+        assert_eq!(nearest_copy(4000.0, 4, 2000.0), 1);
+        assert_eq!(nearest_copy(4000.0, 4, 600.0), 2);
+        assert_eq!(nearest_copy(4000.0, 4, 10.0), 3);
+    }
+
+    #[test]
+    fn copies_are_halved_down_to_a_small_one() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("wide.png");
+        image::RgbImage::new(3001, 1000).save(&path).unwrap();
+
+        let Decoded(copies) = decode(&path).unwrap();
+
+        let widths: Vec<usize> = copies.iter().map(|copy| copy.resolution()[0]).collect();
+        assert_eq!(widths, [3001, 1501, 751, 376]);
     }
 }

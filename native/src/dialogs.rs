@@ -1,0 +1,244 @@
+//! The dialogs that open on top of a folder. While one is open, the voting keys do nothing.
+
+use std::path::PathBuf;
+use std::time::Duration;
+
+use eframe::egui::{ComboBox, Context, DragValue, Id, Key, Modal, ProgressBar, Ui};
+
+use crate::app::{AMBER, Action, Ranking, primary_button};
+use crate::import::{Compared, Comparison, SourceOrder};
+use crate::session::Session;
+use crate::store::Folder;
+
+pub enum Dialog {
+    Goal {
+        target: usize,
+        /// Changing a goal keeps what's been done so far; a new one starts from zero.
+        is_change: bool,
+    },
+    Import(Import),
+    CopyTop {
+        count: usize,
+        ranking: Ranking,
+    },
+}
+
+pub struct Import {
+    /// The folders that could be imported from.
+    pub folders: Vec<Folder>,
+    pub source: Option<Folder>,
+    pub comparison: Option<Comparison>,
+    pub order: SourceOrder,
+    pub is_asking_to_merge: bool,
+}
+
+impl Import {
+    pub fn new(folders: Vec<Folder>) -> Import {
+        Import {
+            folders,
+            source: None,
+            comparison: None,
+            order: SourceOrder::Strict,
+            is_asking_to_merge: false,
+        }
+    }
+}
+
+impl Dialog {
+    pub fn show(&mut self, context: &Context, session: &Session, actions: &mut Vec<Action>) {
+        let response = Modal::new(Id::unique("dialog")).show(context, |ui| {
+            ui.set_width(440.0);
+            ui.spacing_mut().item_spacing.y = 10.0;
+
+            match self {
+                Dialog::Goal { target, is_change } => show_goal(ui, target, *is_change, actions),
+                Dialog::Import(import) => import.show(ui, session, actions),
+                Dialog::CopyTop { count, ranking } => show_copy_top(ui, session, count, ranking, actions),
+            }
+        });
+
+        if response.should_close() {
+            actions.push(Action::CloseDialog);
+        }
+    }
+}
+
+fn show_goal(ui: &mut Ui, target: &mut usize, is_change: bool, actions: &mut Vec<Action>) {
+    ui.heading(if is_change { "Change goal" } else { "Set a goal" });
+    ui.horizontal(|ui| {
+        ui.label("Ratings to do:");
+        ui.add(DragValue::new(target).range(1..=1_000_000));
+        for suggestion in [50, 100, 250, 500] {
+            if ui.button(suggestion.to_string()).clicked() {
+                *target = suggestion;
+            }
+        }
+    });
+
+    let label = if is_change { "Save" } else { "Start" };
+    let is_confirmed = ui.input(|input| input.key_pressed(Key::Enter));
+
+    show_buttons(ui, label, true, is_confirmed, actions, || Action::SetGoal {
+        target: *target,
+        is_change,
+    });
+}
+
+impl Import {
+    fn show(&mut self, ui: &mut Ui, session: &Session, actions: &mut Vec<Action>) {
+        ui.heading("Import an order");
+
+        if self.folders.is_empty() {
+            ui.label("Add another folder first, one that shares images with this one.");
+            show_buttons(ui, "Import", false, false, actions, || Action::CloseDialog);
+            return;
+        }
+
+        ui.label("Use the order another folder already has for the images both folders share:");
+
+        let selected = self.source.as_ref().map_or("Choose a folder", |folder| &folder.label);
+        ComboBox::from_id_salt("source")
+            .width(ui.available_width())
+            .selected_text(selected)
+            .show_ui(ui, |ui| {
+                for folder in &self.folders {
+                    let is_selected = self.source.as_ref() == Some(folder);
+                    if ui
+                        .selectable_label(is_selected, &folder.label)
+                        .on_hover_text(&folder.path)
+                        .clicked()
+                    {
+                        actions.push(Action::CompareWith(folder.clone()));
+                    }
+                }
+            });
+
+        ui.horizontal(|ui| {
+            let strict = ui.radio_value(&mut self.order, SourceOrder::Strict, "Strict order");
+            strict.on_hover_text("Exact, but only covers the images that folder has placed.");
+            let rating = ui.radio_value(&mut self.order, SourceOrder::Rating, "Rating order");
+            rating.on_hover_text("A best guess that covers every image that folder has votes for.");
+        });
+
+        let mut can_import = false;
+
+        if let Some(comparison) = &mut self.comparison {
+            let progress = comparison.progress();
+
+            match comparison.result() {
+                None => {
+                    ui.add(ProgressBar::new(progress.unwrap_or(0.0)).text("Comparing images…"));
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+                Some(Err(error)) => {
+                    ui.colored_label(AMBER, format!("Couldn't compare the folders: {error}"));
+                }
+                Some(Ok(compared)) => {
+                    show_matches(ui, compared);
+                    can_import = compared.matches.files.len() >= 2;
+                }
+            }
+        }
+
+        if self.is_asking_to_merge {
+            ui.colored_label(
+                AMBER,
+                format!(
+                    "{} already has votes. Merge the imported order into them? Where they disagree, \
+                     your existing votes win.",
+                    session.folder.label
+                ),
+            );
+        }
+
+        let merge = self.is_asking_to_merge;
+        let label = if merge { "Merge" } else { "Import" };
+        show_buttons(ui, label, can_import, false, actions, || Action::Import { merge });
+    }
+}
+
+fn show_matches(ui: &mut Ui, compared: &Compared) {
+    let matches = &compared.matches;
+    let renamed = match matches.renamed {
+        0 => String::new(),
+        count => format!(" ({count} under a different filename)"),
+    };
+
+    ui.label(format!(
+        "{} of this folder's {} images match{renamed}.",
+        matches.files.len(),
+        compared.target_files
+    ));
+
+    if matches.different > 0 {
+        ui.weak(format!(
+            "{} skipped, because the filename is the same but the picture isn't.",
+            matches.different
+        ));
+    }
+    if matches.ambiguous > 0 {
+        ui.weak(format!(
+            "{} skipped, because the same image exists more than once.",
+            matches.ambiguous
+        ));
+    }
+}
+
+fn show_copy_top(ui: &mut Ui, session: &Session, count: &mut usize, ranking: &mut Ranking, actions: &mut Vec<Action>) {
+    ui.heading("Copy the best images");
+    ui.label("Copies them to another folder, with their rank in front of the filename.");
+    ui.horizontal(|ui| {
+        ui.label("How many:");
+        ui.add(DragValue::new(count).range(1..=session.files.len().max(1)));
+        ui.radio_value(ranking, Ranking::Rating, "Rating order");
+        ui.radio_value(ranking, Ranking::Strict, "Strict order");
+    });
+
+    // Past the placed images, the strict order is only the order they were found in...
+    if *ranking == Ranking::Strict && *count > session.placed.len() {
+        ui.colored_label(
+            AMBER,
+            format!(
+                "Only the first {} have a confirmed place so far. The rest aren't in order yet.",
+                session.placed.len()
+            ),
+        );
+    }
+
+    let (count, ranking) = (*count, *ranking);
+    show_buttons(ui, "Choose where…", !session.files.is_empty(), false, actions, || {
+        Action::ChooseCopyDestination { count, ranking }
+    });
+}
+
+fn show_buttons(
+    ui: &mut Ui,
+    label: &str,
+    is_enabled: bool,
+    is_confirmed: bool,
+    actions: &mut Vec<Action>,
+    action: impl FnOnce() -> Action,
+) {
+    ui.horizontal(|ui| {
+        let is_clicked = ui
+            .add_enabled_ui(is_enabled, |ui| primary_button(ui, label).clicked())
+            .inner;
+
+        if is_clicked || (is_enabled && is_confirmed) {
+            actions.push(action());
+        }
+        if ui.button("Cancel").clicked() {
+            actions.push(Action::CloseDialog);
+        }
+    });
+}
+
+/// The images to copy, best first.
+pub fn best(session: &Session, count: usize, ranking: Ranking) -> Vec<PathBuf> {
+    ranking
+        .of(session)
+        .iter()
+        .take(count)
+        .map(|file| session.path_of(file))
+        .collect()
+}

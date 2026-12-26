@@ -8,15 +8,17 @@ publish = false
 [workspace]
 
 [dependencies]
+blake3 = "1"
 dunce = "1"
 eframe = { version = "0.38", features = ["persistence"] }
 fast_image_resize = { version = "6", features = ["image"] }
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"] }
 rfd = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
+serde = { version = "1", features = ["derive"] }
 
 [dev-dependencies]
-egui_kittest = { version = "0.38", features = ["eframe", "wgpu"] }
+egui_kittest = { version = "0.38", features = ["eframe"] }
 tempfile = "3"
 
 [target.'cfg(windows)'.build-dependencies]

@@ -41,6 +41,37 @@ jobs:
             - name: Test
               run: cp .env.example .env && cargo test
 
+    native:
+        name: Native app
+        runs-on: windows-latest
+        defaults:
+            run:
+                working-directory: native
+        env:
+            CARGO_TERM_COLOR: always
+            CARGO_INCREMENTAL: 0
+            CARGO_BUILD_BUILD_DIR: '{workspace-root}/target'
+        steps:
+            - uses: actions/checkout@v7
+
+            - uses: dtolnay/rust-toolchain@stable
+              with:
+                  components: rustfmt, clippy
+
+            - name: Check formatting
+              run: cargo fmt --check
+
+            - uses: Swatinem/rust-cache@v2
+              with:
+                  workspaces: native
+                  cache-on-failure: true
+
+            - name: Lint
+              run: cargo clippy --all-targets -- -D warnings
+
+            - name: Test
+              run: cargo test
+
     frontend:
         name: Frontend
         runs-on: ubuntu-latest

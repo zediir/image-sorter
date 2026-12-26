@@ -1,14 +1,12 @@
+//! Finds the images two folders share. Also compiled into the native app, so it stays free of Laravel.
+
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::{Arc, LazyLock, Mutex, PoisonError};
+use std::sync::{LazyLock, Mutex, PoisonError};
 use std::time::SystemTime;
-
-use laravel::task;
-
-use crate::models::ImageFolder;
 
 /// Which files of one folder are the same images as files in another.
 #[derive(Clone, Debug, Default)]
@@ -43,24 +41,8 @@ impl Progress {
 
 /// Matches by content alone: a shared filename proves nothing (every camera has an `IMG_0001.jpg`),
 /// and `images:copy-top` renames what it copies. Names only decide between identical copies. Only
-/// files whose size occurs on both sides are ever read.
-pub async fn between(
-    source: &ImageFolder,
-    source_files: &[String],
-    target: &ImageFolder,
-    target_files: &[String],
-    progress: Arc<Progress>,
-) -> laravel::Result<Matches> {
-    let (source_dir, target_dir) = (PathBuf::from(&source.path), PathBuf::from(&target.path));
-    let (source_files, target_files) = (source_files.to_vec(), target_files.to_vec());
-
-    Ok(
-        task::spawn_blocking(move || match_contents(&source_dir, &source_files, &target_dir, &target_files, &progress))
-            .await?,
-    )
-}
-
-fn match_contents(
+/// files whose size occurs on both sides are ever read, which can still take a while.
+pub fn between(
     source_dir: &Path,
     source_files: &[String],
     target_dir: &Path,

@@ -2,7 +2,14 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 mod app;
+mod dialogs;
+mod export;
+mod goal;
+#[path = "../../src/actions/image_matching.rs"]
+mod image_matching;
 mod images;
+mod import;
+mod monitors;
 #[allow(dead_code)]
 #[path = "../../src/ranking/mod.rs"]
 mod ranking;
@@ -37,7 +44,8 @@ fn run() -> Result<(), Box<dyn Error>> {
         viewport: ViewportBuilder::default()
             .with_title(NAME)
             .with_icon(icon()?)
-            .with_inner_size([1440.0, 900.0]),
+            .with_inner_size([1440.0, 900.0])
+            .with_min_inner_size([900.0, 560.0]),
         // It would remember the size of two-monitor mode when closed there.
         persist_window: false,
         ..Default::default()

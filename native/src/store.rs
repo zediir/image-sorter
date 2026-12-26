@@ -1,11 +1,14 @@
-//! The SQLite side: the same tables and rules as the web app's `ImageFolder` model.
+//! The SQLite side: the same tables and rules as the web app's `ImageFolder` model, plus `goals`,
+//! which the web app keeps in the browser.
 
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 use rusqlite::{Connection, OpenFlags, OptionalExtension, Result, params};
 
+use crate::goal::Goal;
 use crate::ranking::Vote;
+use crate::ranking::transfer::Transfer;
 
 const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "gif", "webp", "bmp"];
 
@@ -48,6 +51,12 @@ const SCHEMA: &str = "
         created_at datetime null,
         updated_at datetime null,
         unique (image_folder_id, import_number, filename)
+    );
+    create table if not exists goals (
+        image_folder_id integer primary key not null references image_folders (id) on delete cascade,
+        target integer not null,
+        baseline integer not null,
+        reached tinyint(1) not null
     );
 ";
 
@@ -229,6 +238,125 @@ impl Store {
             None => Ok(false),
         }
     }
+
+    /// Writes an import down: the new discovery order, the votes, and the order they came from.
+    pub fn import(&mut self, folder: &Folder, transfer: &Transfer) -> Result<()> {
+        let is_new_order =
+            transfer.reference.len() >= 2 && !self.imported_orders(folder)?.contains(&transfer.reference);
+        let transaction = self.db.transaction()?;
+
+        rewrite_discovery_order(&transaction, folder, transfer)?;
+
+        {
+            let mut insert = transaction.prepare(&format!(
+                "insert into sort_orders
+                 (image_folder_id, filename1, filename2, is_greater, is_imported, created_at, updated_at)
+                 values (?1, ?2, ?3, ?4, 1, {NOW}, {NOW})"
+            ))?;
+            for vote in &transfer.votes {
+                insert.execute(params![folder.id, vote.filename1, vote.filename2, vote.is_greater])?;
+            }
+        }
+
+        // Kept alongside the votes because later insertions can ask pairs nobody could foresee now...
+        if is_new_order {
+            let number: i64 = transaction.query_row(
+                "select coalesce(max(import_number), 0) + 1 from imported_ranks where image_folder_id = ?1",
+                [folder.id],
+                |row| row.get(0),
+            )?;
+            let mut insert = transaction.prepare(&format!(
+                "insert into imported_ranks (image_folder_id, import_number, filename, rank, created_at, updated_at)
+                 values (?1, ?2, ?3, ?4, {NOW}, {NOW})"
+            ))?;
+            for (rank, filename) in transfer.reference.iter().enumerate() {
+                insert.execute(params![folder.id, number, filename, rank as i64])?;
+            }
+        }
+
+        transaction.commit()
+    }
+
+    pub fn goal(&self, folder: &Folder) -> Result<Option<Goal>> {
+        self.db
+            .query_row(
+                "select target, baseline, reached from goals where image_folder_id = ?1",
+                [folder.id],
+                |row| {
+                    Ok(Goal {
+                        target: row.get::<_, i64>(0)? as usize,
+                        baseline: row.get::<_, i64>(1)? as usize,
+                        reached: row.get(2)?,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    pub fn save_goal(&self, folder: &Folder, goal: Option<Goal>) -> Result<()> {
+        match goal {
+            Some(goal) => self.db.execute(
+                "insert or replace into goals (image_folder_id, target, baseline, reached) values (?1, ?2, ?3, ?4)",
+                params![folder.id, goal.target as i64, goal.baseline as i64, goal.reached],
+            )?,
+            None => self
+                .db
+                .execute("delete from goals where image_folder_id = ?1", [folder.id])?,
+        };
+
+        Ok(())
+    }
+}
+
+/// Discovery order lives in the ids, so changing it means writing the rows again. Rows of deleted
+/// files among the already-placed ones hold their place, in case the file comes back.
+fn rewrite_discovery_order(db: &Connection, folder: &Folder, transfer: &Transfer) -> Result<()> {
+    type Row = (i64, String, Option<String>, Option<String>);
+
+    let tracked: Vec<Row> = db
+        .prepare(
+            "select id, filename, created_at, updated_at from image_folder_files
+             where image_folder_id = ?1 order by id",
+        )?
+        .query_map([folder.id], |row| {
+            Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?))
+        })?
+        .collect::<Result<_>>()?;
+
+    let kept = transfer.files[..transfer.kept_prefix]
+        .last()
+        .and_then(|last| tracked.iter().position(|row| row.1 == *last))
+        .map_or(0, |at| at + 1);
+
+    let Some(first) = tracked.get(kept) else {
+        return Ok(());
+    };
+
+    let mut remaining: HashMap<&str, &Row> = tracked[kept..].iter().map(|row| (row.1.as_str(), row)).collect();
+    let mut reordered: Vec<&Row> = transfer
+        .files
+        .iter()
+        .filter_map(|filename| remaining.remove(filename.as_str()))
+        .collect();
+    reordered.extend(
+        tracked[kept..]
+            .iter()
+            .filter(|row| remaining.contains_key(row.1.as_str())),
+    );
+
+    db.execute(
+        "delete from image_folder_files where image_folder_id = ?1 and id >= ?2",
+        [folder.id, first.0],
+    )?;
+
+    let mut insert = db.prepare(
+        "insert into image_folder_files (image_folder_id, filename, created_at, updated_at) values (?1, ?2, ?3, ?4)",
+    )?;
+    for (_, filename, created_at, updated_at) in reordered {
+        insert.execute(params![folder.id, filename, created_at, updated_at])?;
+    }
+
+    Ok(())
 }
 
 /// Every file ever seen in the folder, including ones since deleted.

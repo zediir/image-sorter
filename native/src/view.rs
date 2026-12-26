@@ -86,9 +86,14 @@ impl View {
             }
         }
 
-        let rect = self.place(area, picture.size);
-        let scale = rect.width() * ui.ctx().pixels_per_point() / picture.size.x;
-        let texture = picture.texture(ui.ctx(), scale).id();
+        // The other image may have another shape, or its area another size, so what the shared view
+        // points at can be beyond the edge here.
+        let mut shown = *self;
+        shown.keep_in(area, picture.size);
+
+        let rect = shown.place(area, picture.size);
+        let width = rect.width() * ui.ctx().pixels_per_point();
+        let texture = picture.texture(ui.ctx(), width).id();
         let whole_texture = Rect::from_min_max(pos2(0.0, 0.0), pos2(1.0, 1.0));
 
         ui.painter_at(area).image(texture, rect, whole_texture, Color32::WHITE);

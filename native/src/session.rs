@@ -99,6 +99,38 @@ impl Session {
             .collect()
     }
 
+    /// Picks up images added to or deleted from the folder since it was opened.
+    pub fn rescan(&mut self, store: &mut Store) -> Result<(), Box<dyn Error>> {
+        let present = list_images(Path::new(&self.folder.path))?;
+        let known: HashSet<&String> = self.files.iter().collect();
+
+        if present.len() != known.len() || !present.iter().all(|file| known.contains(file)) {
+            let refining = self.refining;
+            *self = Session::open(store, self.folder.clone())?;
+            self.refining = refining;
+        }
+
+        Ok(())
+    }
+
+    /// Every vote, imported ones included.
+    pub fn votes(&self) -> &[Vote] {
+        &self.votes
+    }
+
+    /// The votes cast in this folder itself: what a goal counts.
+    pub fn vote_count(&self) -> usize {
+        self.votes.iter().filter(|vote| !vote.is_imported).count()
+    }
+
+    pub fn knowledge(&self) -> Knowledge<'_> {
+        Knowledge {
+            files: &self.files,
+            votes: &self.votes,
+            references: &self.imported_orders,
+        }
+    }
+
     pub fn path_of(&self, filename: &str) -> PathBuf {
         Path::new(&self.folder.path).join(filename)
     }
@@ -204,6 +236,18 @@ mod tests {
         assert_eq!(session.files, ["m.jpg", "n.jpg", "a.jpg"]);
         assert_eq!(session.pair().unwrap().0, "a.jpg");
         assert_eq!(session.placed.len(), 2);
+    }
+
+    #[test]
+    fn a_rescan_notices_new_and_deleted_images() {
+        let (directory, mut store, mut session) = open(&["m.jpg", "n.jpg"]);
+        answer(&mut session, &mut store);
+        std::fs::write(directory.path().join("a.jpg"), "").unwrap();
+        std::fs::remove_file(directory.path().join("m.jpg")).unwrap();
+
+        session.rescan(&mut store).unwrap();
+
+        assert_eq!(session.files, ["n.jpg", "a.jpg"]);
     }
 
     #[test]

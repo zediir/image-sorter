@@ -1,7 +1,9 @@
 use std::collections::{HashMap, HashSet};
+use std::path::PathBuf;
 use std::sync::{Arc, LazyLock, Mutex, PoisonError};
 
 use laravel::db::{self, values};
+use laravel::task;
 use serde::Serialize;
 
 use crate::actions::image_matching::{self, Matches, Progress};
@@ -118,7 +120,13 @@ async fn match_folders(target: &ImageFolder, source: &ImageFolder) -> laravel::R
     let target_files = target.list_image_filenames().await?;
     let comparison = Comparison::start(target, source);
     let progress = comparison.progress.clone();
-    let matches = image_matching::between(source, &source_files, target, &target_files, progress).await?;
+    let (source_count, target_count) = (source_files.len(), target_files.len());
+    let (source_dir, target_dir) = (PathBuf::from(&source.path), PathBuf::from(&target.path));
+
+    let matches = task::spawn_blocking(move || {
+        image_matching::between(&source_dir, &source_files, &target_dir, &target_files, &progress)
+    })
+    .await?;
     drop(comparison);
 
     let preview = Preview {
@@ -126,8 +134,8 @@ async fn match_folders(target: &ImageFolder, source: &ImageFolder) -> laravel::R
         renamed: matches.renamed,
         different: matches.different,
         ambiguous: matches.ambiguous,
-        source_files: source_files.len(),
-        target_files: target_files.len(),
+        source_files: source_count,
+        target_files: target_count,
         source_has_votes: source.has_votes().await?,
         target_has_votes: target.has_votes().await?,
     };
