@@ -22,15 +22,11 @@ pub fn configure() -> ApplicationBuilder {
         .refresh_database()
 }
 
-/// sqlx 0.9 panics turning a SQLite path with a drive letter or backslashes into a URL, which
-/// `refresh_database` does on boot. A drive-less, forward-slash absolute path sidesteps it on
-/// Windows (it resolves against the current drive, which `cargo test` keeps on the package's)...
 fn database_url() -> String {
-    let path = concat!(env!("CARGO_MANIFEST_DIR"), "/storage/app/testing.sqlite").replace('\\', "/");
-    let path = match path.split_once(':') {
-        Some((drive, rest)) if drive.len() == 1 => rest.to_owned(),
-        _ => path,
-    };
-
-    format!("sqlite://{path}?mode=rwc")
+    concat!(
+        "sqlite://",
+        env!("CARGO_MANIFEST_DIR"),
+        "/storage/app/testing.sqlite?mode=rwc"
+    )
+    .to_owned()
 }

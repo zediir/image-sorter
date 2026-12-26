@@ -1,7 +1,7 @@
 # image-sorter (Laravel for Rust)
 
 A personal app for ranking images by repeatedly asking "which of these two is better". A
-port of the PHP/Laravel `image-sorter` app to Laravel for Rust (`laravel-rust` 0.1.x,
+port of the PHP/Laravel `image-sorter` app to Laravel for Rust (`laravel-rust` 0.6.x,
 beta), with the same Vue 3 frontend, the same routes and JSON, and the same algorithms
 (the port was checked to produce identical state JSON against the PHP app on real data).
 
@@ -134,11 +134,6 @@ Migrations are forward-only and compiled into the binary.
 
 ## Testing notes
 
-- **SQLite test paths on Windows.** sqlx 0.9 panics when it converts a SQLite path with a
-  drive letter or a backslash into a URL, which `refresh_database()` does at boot.
-  `src/testing.rs` therefore uses `for_testing(".")` and a forward-slash `DATABASE_URL` with
-  no drive letter. Don't "simplify" it back to `env!("CARGO_MANIFEST_DIR")`. The running
-  app isn't affected.
 - Folder listings read the real filesystem, so feature tests use `tests/support::TempDir`
   (a real temp directory, removed on drop) rather than a storage fake.
 - `tests/support::page_state` reads the state the way the browser does: it fetches the sort
