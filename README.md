@@ -85,15 +85,26 @@ Copy a folder's best images somewhere else, with their rank in front of the file
 
 ### A slideshow of the best
 
-**Set as wallpaper…** shows a folder's best images as your desktop background, with a different one on
-each monitor. You choose how many, how long each one stays, and whether they come in order or at
-random. The monitors can change all at once or one at a time. Random is a shuffled deck, so every
-image has its turn before any comes back, however many there are.
+Press **Set as wallpaper…** to show a folder's best images on your desktop, with a different one on
+each monitor.
 
-It keeps going when you close the app, and starts again with Windows. Its icon next to the clock can
-skip ahead, pause, or stop it, and turn off starting with Windows. The images aren't copied, so it
-passes over any you move or delete. (Only for files over 16 MB, which Windows can refuse, there's one
-smaller temporary copy per monitor.) Votes you cast later don't change it until you start it again.
+![The slideshow dialog: the 10 best images in random order, 60 seconds each, one monitor at a time](docs/screenshots/slideshow.png)
+
+- **How many**, and by which ranking.
+- **Seconds per image**, from 5 up.
+- **In order** or **Random**. Random is a shuffled deck: every image has its turn before any comes
+  back, however many there are.
+- **All at once** or **One at a time**. When the monitors take turns, every image still stays for the
+  full time, so with 60 seconds and two monitors, one of them changes every 30 seconds.
+
+The dialog remembers what you chose last. The slideshow keeps going when you close the app, and starts
+again with Windows. Right-click its icon next to the clock to skip ahead, pause, or stop it:
+
+![The icon's menu: Next, Pause, Open Image Sorter, Start with Windows, and Stop slideshow](docs/screenshots/slideshow-menu.png)
+
+Your images aren't copied, so the slideshow passes over any you move or delete. Only for files over
+16 MB, which Windows can refuse, there's one smaller temporary copy per monitor. Votes you cast later
+don't change the slideshow until you start it again.
 
 ## Keyboard shortcuts
 
