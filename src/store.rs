@@ -2,13 +2,15 @@
 //! be taken over.
 
 use std::collections::{HashMap, HashSet};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
-use rusqlite::{Connection, OptionalExtension, Result, params};
+use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 
+use crate::app::Ranking;
 use crate::goal::Goal;
 use crate::ranking::Vote;
 use crate::ranking::transfer::Transfer;
+use crate::slideshow::{Settings, Slideshow};
 
 const IMAGE_EXTENSIONS: [&str; 6] = ["jpg", "jpeg", "png", "gif", "webp", "bmp"];
 
@@ -57,6 +59,23 @@ const SCHEMA: &str = "
         baseline integer not null,
         reached tinyint(1) not null
     );
+    create table if not exists slideshow (
+        only_row integer primary key not null check (only_row = 1),
+        id integer not null,
+        is_running tinyint(1) not null,
+        image_count integer not null,
+        is_strict tinyint(1) not null,
+        seconds integer not null,
+        is_random tinyint(1) not null,
+        takes_turns tinyint(1) not null default 0,
+        is_paused tinyint(1) not null default 0,
+        starts_with_windows tinyint(1) not null default 1,
+        next integer not null default 0
+    );
+    create table if not exists slideshow_images (
+        position integer primary key not null,
+        path varchar not null
+    );
 ";
 
 #[derive(Clone, Debug, PartialEq)]
@@ -83,6 +102,7 @@ impl Store {
     fn prepare(db: Connection) -> Result<Store> {
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(SCHEMA)?;
+        add_slideshow_choices(&db)?;
 
         Ok(Store { db })
     }
@@ -296,14 +316,117 @@ impl Store {
 
         Ok(())
     }
+
+    /// The file this database is in. `None` for the ones in memory that tests use.
+    pub fn file(&self) -> Option<PathBuf> {
+        self.db.path().filter(|path| !path.is_empty()).map(PathBuf::from)
+    }
+
+    /// What the last slideshow was started with, whether or not it's still running.
+    pub fn slideshow_settings(&self) -> Result<Option<Settings>> {
+        self.db
+            .query_row(
+                "select image_count, is_strict, seconds, is_random, takes_turns from slideshow",
+                [],
+                read_settings,
+            )
+            .optional()
+    }
+
+    /// Replaces the slideshow there was, but keeps whether it starts with Windows.
+    pub fn start_slideshow(&mut self, settings: Settings, deck: &[PathBuf]) -> Result<()> {
+        let transaction = self.db.transaction()?;
+
+        transaction.execute(
+            "insert into slideshow (only_row, id, is_running, image_count, is_strict, seconds, is_random, takes_turns)
+             values (1, 1, 1, ?1, ?2, ?3, ?4, ?5)
+             on conflict do update set id = id + 1, is_running = 1, image_count = ?1, is_strict = ?2, seconds = ?3,
+             is_random = ?4, takes_turns = ?5, is_paused = 0, next = 0",
+            params![
+                settings.count as i64,
+                settings.ranking == Ranking::Strict,
+                settings.seconds,
+                settings.is_random,
+                settings.takes_turns
+            ],
+        )?;
+        write_deck(&transaction, deck)?;
+
+        transaction.commit()
+    }
+
+    pub fn stop_slideshow(&self) -> Result<()> {
+        self.db.execute("update slideshow set is_running = 0", [])?;
+
+        Ok(())
+    }
+
+    /// The id of the running slideshow, if there is one.
+    pub fn running_slideshow(&self) -> Result<Option<i64>> {
+        self.db
+            .query_row("select id from slideshow where is_running", [], |row| row.get(0))
+            .optional()
+    }
+
+    /// The running slideshow, if there is one.
+    pub fn slideshow(&self) -> Result<Option<Slideshow>> {
+        // One transaction, so that a slideshow started right now can't mix with the one before.
+        let transaction = self.db.unchecked_transaction()?;
+        let deck = transaction
+            .prepare("select path from slideshow_images order by position")?
+            .query_map([], |row| row.get::<_, String>(0).map(PathBuf::from))?
+            .collect::<Result<_>>()?;
+
+        transaction
+            .query_row(
+                "select image_count, is_strict, seconds, is_random, takes_turns, id, is_paused, starts_with_windows, next
+                 from slideshow where is_running",
+                [],
+                |row| {
+                    Ok(Slideshow {
+                        id: row.get(5)?,
+                        settings: read_settings(row)?,
+                        is_paused: row.get(6)?,
+                        starts_with_windows: row.get(7)?,
+                        deck,
+                        next: row.get::<_, i64>(8)? as usize,
+                    })
+                },
+            )
+            .optional()
+    }
+
+    /// Writes down where a slideshow is, unless another one was started in the meantime.
+    pub fn save_slideshow_progress(&mut self, slideshow: &Slideshow, is_reshuffled: bool) -> Result<()> {
+        let transaction = self.db.transaction()?;
+        let updated = transaction.execute(
+            "update slideshow set next = ?2 where id = ?1",
+            params![slideshow.id, slideshow.next as i64],
+        )?;
+        if updated > 0 && is_reshuffled {
+            write_deck(&transaction, &slideshow.deck)?;
+        }
+
+        transaction.commit()
+    }
+
+    /// Saves what the tray icon's menu can change.
+    pub fn save_slideshow_options(&self, slideshow: &Slideshow) -> Result<()> {
+        self.db.execute(
+            "update slideshow set starts_with_windows = ?2, is_paused = iif(id = ?1, ?3, is_paused)",
+            params![slideshow.id, slideshow.starts_with_windows, slideshow.is_paused],
+        )?;
+
+        Ok(())
+    }
 }
 
 /// Discovery order lives in the ids, so changing it means writing the rows again. Rows of deleted
 /// files among the already-placed ones hold their place, in case the file comes back.
 fn rewrite_discovery_order(db: &Connection, folder: &Folder, transfer: &Transfer) -> Result<()> {
-    type Row = (i64, String, Option<String>, Option<String>);
+    type Tracked = (i64, String, Option<String>, Option<String>);
 
-    let tracked: Vec<Row> = db
+    let tracked: Vec<Tracked> = db
         .prepare(
             "select id, filename, created_at, updated_at from image_folder_files
              where image_folder_id = ?1 order by id",
@@ -322,8 +445,8 @@ fn rewrite_discovery_order(db: &Connection, folder: &Folder, transfer: &Transfer
         return Ok(());
     };
 
-    let mut remaining: HashMap<&str, &Row> = tracked[kept..].iter().map(|row| (row.1.as_str(), row)).collect();
-    let mut reordered: Vec<&Row> = transfer
+    let mut remaining: HashMap<&str, &Tracked> = tracked[kept..].iter().map(|row| (row.1.as_str(), row)).collect();
+    let mut reordered: Vec<&Tracked> = transfer
         .files
         .iter()
         .filter_map(|filename| remaining.remove(filename.as_str()))
@@ -344,6 +467,54 @@ fn rewrite_discovery_order(db: &Connection, folder: &Folder, transfer: &Transfer
     )?;
     for (_, filename, created_at, updated_at) in reordered {
         insert.execute(params![folder.id, filename, created_at, updated_at])?;
+    }
+
+    Ok(())
+}
+
+/// Adds what the first slideshows didn't write down. How many images were chosen shows in the deck.
+fn add_slideshow_choices(db: &Connection) -> Result<()> {
+    let is_missing = |column: &str| -> Result<bool> {
+        let is_there = db
+            .prepare("select 1 from pragma_table_info('slideshow') where name = ?1")?
+            .exists([column])?;
+
+        Ok(!is_there)
+    };
+
+    if is_missing("image_count")? {
+        db.execute_batch(
+            "begin;
+             alter table slideshow add column image_count integer not null default 50;
+             alter table slideshow add column is_strict tinyint(1) not null default 0;
+             update slideshow set image_count = (select count(*) from slideshow_images);
+             commit;",
+        )?;
+    }
+    if is_missing("takes_turns")? {
+        db.execute_batch("alter table slideshow add column takes_turns tinyint(1) not null default 0;")?;
+    }
+
+    Ok(())
+}
+
+/// From a row that starts with `image_count, is_strict, seconds, is_random, takes_turns`.
+fn read_settings(row: &Row) -> Result<Settings> {
+    Ok(Settings {
+        count: row.get::<_, i64>(0)? as usize,
+        ranking: if row.get(1)? { Ranking::Strict } else { Ranking::Rating },
+        seconds: row.get(2)?,
+        is_random: row.get(3)?,
+        takes_turns: row.get(4)?,
+    })
+}
+
+fn write_deck(db: &Connection, deck: &[PathBuf]) -> Result<()> {
+    db.execute("delete from slideshow_images", [])?;
+
+    let mut insert = db.prepare("insert into slideshow_images (position, path) values (?1, ?2)")?;
+    for (position, image) in deck.iter().enumerate() {
+        insert.execute(params![position as i64, image.to_string_lossy()])?;
     }
 
     Ok(())
@@ -381,4 +552,99 @@ fn is_image(filename: &str) -> bool {
         .extension()
         .and_then(|extension| extension.to_str())
         .is_some_and(|extension| IMAGE_EXTENSIONS.contains(&extension.to_lowercase().as_str()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::slideshow::Shown;
+
+    const RANDOM: Settings = Settings {
+        count: 3,
+        ranking: Ranking::Strict,
+        seconds: 30,
+        is_random: true,
+        takes_turns: true,
+    };
+
+    fn deck(names: &[&str]) -> Vec<PathBuf> {
+        names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_slideshow_continues_where_it_was() {
+        let mut store = Store::in_memory();
+        store.start_slideshow(RANDOM, &deck(&["a", "b", "c"])).unwrap();
+
+        let mut slideshow = store.slideshow().unwrap().unwrap();
+        for _ in 0..2 {
+            let change = slideshow.advance(&mut Shown::default(), 2, |_| true);
+            store.save_slideshow_progress(&slideshow, change.is_reshuffled).unwrap();
+        }
+        slideshow.is_paused = true;
+        slideshow.starts_with_windows = false;
+        store.save_slideshow_options(&slideshow).unwrap();
+
+        assert_eq!(store.slideshow().unwrap(), Some(slideshow));
+    }
+
+    #[test]
+    fn a_new_slideshow_replaces_the_old_one_but_not_how_it_starts() {
+        let mut store = Store::in_memory();
+        store.start_slideshow(RANDOM, &deck(&["a", "b"])).unwrap();
+        let mut old = store.slideshow().unwrap().unwrap();
+        old.starts_with_windows = false;
+        store.save_slideshow_options(&old).unwrap();
+
+        store.start_slideshow(Settings::default(), &deck(&["c"])).unwrap();
+        // The tray application hasn't noticed yet, and saves the old one once more.
+        old.advance(&mut Shown::default(), 1, |_| true);
+        store.save_slideshow_progress(&old, true).unwrap();
+
+        let new = store.slideshow().unwrap().unwrap();
+        assert_ne!(new.id, old.id);
+        assert_eq!((new.deck, new.next), (deck(&["c"]), 0));
+        assert!(!new.starts_with_windows);
+    }
+
+    #[test]
+    fn a_stopped_slideshow_leaves_its_settings_for_the_next() {
+        let mut store = Store::in_memory();
+        assert_eq!(store.slideshow_settings().unwrap(), None);
+
+        store.start_slideshow(RANDOM, &deck(&["a"])).unwrap();
+        store.stop_slideshow().unwrap();
+
+        assert_eq!(store.running_slideshow().unwrap(), None);
+        assert_eq!(store.slideshow().unwrap(), None);
+        assert_eq!(store.slideshow_settings().unwrap(), Some(RANDOM));
+    }
+
+    #[test]
+    fn a_slideshow_from_before_the_choices_were_saved_is_kept() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(
+            "create table slideshow (
+                 only_row integer primary key not null check (only_row = 1),
+                 id integer not null,
+                 is_running tinyint(1) not null,
+                 seconds integer not null,
+                 is_random tinyint(1) not null,
+                 is_paused tinyint(1) not null default 0,
+                 starts_with_windows tinyint(1) not null default 1,
+                 next integer not null default 0
+             );
+             create table slideshow_images (position integer primary key not null, path varchar not null);
+             insert into slideshow (only_row, id, is_running, seconds, is_random, next) values (1, 7, 1, 30, 1, 1);
+             insert into slideshow_images values (0, 'a'), (1, 'b');",
+        )
+        .unwrap();
+
+        let store = Store::prepare(db).unwrap();
+
+        let slideshow = store.slideshow().unwrap().unwrap();
+        assert_eq!((slideshow.id, slideshow.next), (7, 1));
+        assert_eq!((slideshow.settings.count, slideshow.settings.seconds), (2, 30));
+        assert!(!slideshow.settings.takes_turns);
+    }
 }

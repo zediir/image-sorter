@@ -11,11 +11,17 @@ mod import;
 mod monitors;
 mod ranking;
 mod session;
+mod slideshow;
 mod store;
 mod thumbnails;
+#[cfg(windows)]
+mod tray;
 mod view;
+#[cfg(windows)]
+mod wallpaper;
 
 use std::error::Error;
+use std::ffi::OsString;
 use std::path::PathBuf;
 
 use eframe::egui::{IconData, ViewportBuilder};
@@ -37,7 +43,21 @@ fn main() {
 }
 
 fn run() -> Result<(), Box<dyn Error>> {
-    let store = Store::open(&database()?)?;
+    let mut arguments: Vec<OsString> = std::env::args_os().skip(1).collect();
+    let is_slideshow = arguments.first().is_some_and(|first| first == slideshow::ARGUMENT);
+    if is_slideshow {
+        arguments.remove(0);
+    }
+    let database = database(arguments.into_iter().next())?;
+    let store = Store::open(&database)?;
+
+    if is_slideshow {
+        #[cfg(windows)]
+        return tray::run(store, std::path::absolute(database)?);
+        #[cfg(not(windows))]
+        return Err("Slideshows only work on Windows.".into());
+    }
+
     let options = eframe::NativeOptions {
         viewport: ViewportBuilder::default()
             .with_title(NAME)
@@ -78,8 +98,8 @@ fn icon() -> Result<IconData, image::ImageError> {
 
 /// The database given on the command line, or else the user's own, kept with the settings so that
 /// updating or moving the program never touches it.
-fn database() -> Result<PathBuf, Box<dyn Error>> {
-    if let Some(path) = std::env::args_os().nth(1) {
+fn database(argument: Option<OsString>) -> Result<PathBuf, Box<dyn Error>> {
+    if let Some(path) = argument {
         return Ok(path.into());
     }
 

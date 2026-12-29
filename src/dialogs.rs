@@ -8,6 +8,7 @@ use eframe::egui::{ComboBox, Context, DragValue, Id, Key, Modal, ProgressBar, Ui
 use crate::app::{AMBER, Action, Ranking, primary_button};
 use crate::import::{Compared, Comparison, SourceOrder};
 use crate::session::Session;
+use crate::slideshow::{MAX_SECONDS, MIN_SECONDS, Settings};
 use crate::store::Folder;
 
 pub enum Dialog {
@@ -21,6 +22,7 @@ pub enum Dialog {
         count: usize,
         ranking: Ranking,
     },
+    Wallpaper(Settings),
 }
 
 pub struct Import {
@@ -54,6 +56,7 @@ impl Dialog {
                 Dialog::Goal { target, is_change } => show_goal(ui, target, *is_change, actions),
                 Dialog::Import(import) => import.show(ui, session, actions),
                 Dialog::CopyTop { count, ranking } => show_copy_top(ui, session, count, ranking, actions),
+                Dialog::Wallpaper(settings) => show_wallpaper(ui, session, settings, actions),
             }
         });
 
@@ -187,6 +190,40 @@ fn show_matches(ui: &mut Ui, compared: &Compared) {
 fn show_copy_top(ui: &mut Ui, session: &Session, count: &mut usize, ranking: &mut Ranking, actions: &mut Vec<Action>) {
     ui.heading("Copy the best images");
     ui.label("Copies them to another folder, with their rank in front of the filename.");
+    show_best(ui, session, count, ranking);
+
+    let (count, ranking) = (*count, *ranking);
+    show_buttons(ui, "Choose where…", !session.files.is_empty(), false, actions, || {
+        Action::ChooseCopyDestination { count, ranking }
+    });
+}
+
+fn show_wallpaper(ui: &mut Ui, session: &Session, settings: &mut Settings, actions: &mut Vec<Action>) {
+    ui.heading("Set the best images as wallpaper");
+    ui.label("Shows them as a slideshow, with a different image on each monitor.");
+    show_best(ui, session, &mut settings.count, &mut settings.ranking);
+    ui.horizontal(|ui| {
+        ui.label("Seconds per image:");
+        ui.add(DragValue::new(&mut settings.seconds).range(MIN_SECONDS..=MAX_SECONDS));
+        ui.radio_value(&mut settings.is_random, false, "In order");
+        ui.radio_value(&mut settings.is_random, true, "Random");
+    });
+    ui.horizontal(|ui| {
+        ui.label("Monitors change:");
+        ui.radio_value(&mut settings.takes_turns, false, "All at once");
+        let one_at_a_time = ui.radio_value(&mut settings.takes_turns, true, "One at a time");
+        one_at_a_time.on_hover_text("From left to right. Every image still stays for the full time.");
+    });
+    ui.weak("It keeps going when you close this window. Its icon next to the clock can pause or stop it.");
+
+    let settings = *settings;
+    show_buttons(ui, "Start", !session.files.is_empty(), false, actions, || {
+        Action::StartSlideshow(settings)
+    });
+}
+
+/// Asks which images are the best ones.
+fn show_best(ui: &mut Ui, session: &Session, count: &mut usize, ranking: &mut Ranking) {
     ui.horizontal(|ui| {
         ui.label("How many:");
         ui.add(DragValue::new(count).range(1..=session.files.len().max(1)));
@@ -204,11 +241,6 @@ fn show_copy_top(ui: &mut Ui, session: &Session, count: &mut usize, ranking: &mu
             ),
         );
     }
-
-    let (count, ranking) = (*count, *ranking);
-    show_buttons(ui, "Choose where…", !session.files.is_empty(), false, actions, || {
-        Action::ChooseCopyDestination { count, ranking }
-    });
 }
 
 fn show_buttons(
@@ -233,7 +265,7 @@ fn show_buttons(
     });
 }
 
-/// The images to copy, best first.
+/// The best images, best first.
 pub fn best(session: &Session, count: usize, ranking: Ranking) -> Vec<PathBuf> {
     ranking
         .of(session)

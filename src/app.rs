@@ -18,6 +18,7 @@ use crate::images::{self, Images};
 use crate::import::{self, Comparison, Outcome};
 use crate::monitors::{Coverage, Monitors, Spread};
 use crate::session::Session;
+use crate::slideshow::{self, Settings};
 use crate::store::{Folder, Store};
 use crate::thumbnails;
 use crate::view::View;
@@ -51,6 +52,8 @@ pub struct App {
     favorite_spread: Option<Spread>,
     /// Shows only the images, on the whole monitor.
     is_full_screen: bool,
+    /// The tray icon can stop it too, so this is read again when the window gets focus.
+    is_slideshow_running: bool,
 }
 
 struct Message {
@@ -128,6 +131,9 @@ pub enum Action {
     Import { merge: bool },
     AskForCopies,
     ChooseCopyDestination { count: usize, ranking: Ranking },
+    AskForWallpaper,
+    StartSlideshow(Settings),
+    StopSlideshow,
     CloseDialog,
 }
 
@@ -174,6 +180,7 @@ impl App {
 
         Ok(App {
             screen: Screen::Folders(store.folders()?),
+            is_slideshow_running: store.running_slideshow()?.is_some(),
             store,
             images: Images::new(context, 4, 6, images::load),
             thumbnails: Images::new(context, 2, 400, move |path| {
@@ -236,7 +243,9 @@ impl App {
                     }
                     _ => {
                         let has_two_monitors = self.monitors.has_two();
-                        Panel::top("header").show(ui, |ui| show_header(ui, sorting, has_two_monitors, &mut actions));
+                        Panel::top("header").show(ui, |ui| {
+                            show_header(ui, sorting, has_two_monitors, self.is_slideshow_running, &mut actions);
+                        });
                         Panel::right("ranking")
                             .default_size(300.0)
                             .show(ui, |ui| show_ranking(ui, sorting, &mut self.thumbnails, &mut actions));
@@ -348,7 +357,10 @@ impl App {
                     }
                     Action::Back if sorting.showing == Showing::SideBySide => self.is_full_screen = false,
                     Action::Back => sorting.showing = Showing::SideBySide,
-                    Action::Rescan => sorting.session.rescan(&mut self.store)?,
+                    Action::Rescan => {
+                        self.is_slideshow_running = self.store.running_slideshow()?.is_some();
+                        sorting.session.rescan(&mut self.store)?;
+                    }
 
                     Action::AskForGoal { is_change } => {
                         sorting.dialog = Some(Dialog::Goal {
@@ -426,6 +438,33 @@ impl App {
                         let images = dialogs::best(&sorting.session, count, ranking);
                         self.copying = Some(start_copying(images, destination, context.clone()));
                     }
+
+                    Action::AskForWallpaper => {
+                        let mut settings = self.store.slideshow_settings()?.unwrap_or(Settings {
+                            ranking: sorting.ranking,
+                            ..Settings::default()
+                        });
+                        // They can come from a larger folder.
+                        settings.count = settings.count.min(sorting.session.files.len());
+                        sorting.dialog = Some(Dialog::Wallpaper(settings));
+                    }
+                    Action::StartSlideshow(settings) => {
+                        sorting.dialog = None;
+                        let mut images = dialogs::best(&sorting.session, settings.count, settings.ranking);
+                        if settings.is_random {
+                            fastrand::shuffle(&mut images);
+                        }
+                        self.store.start_slideshow(settings, &images)?;
+                        if let Some(database) = self.store.file() {
+                            slideshow::launch(&database)?;
+                        }
+                        self.is_slideshow_running = true;
+                    }
+                    Action::StopSlideshow => {
+                        self.store.stop_slideshow()?;
+                        self.is_slideshow_running = false;
+                    }
+
                     Action::CloseDialog => sorting.dialog = None,
 
                     Action::OpenFolder(_)
@@ -612,7 +651,13 @@ fn show_comparison(ui: &mut Ui, sorting: &mut Sorting, images: &mut Images, acti
     });
 }
 
-fn show_header(ui: &mut Ui, sorting: &Sorting, has_two_monitors: bool, actions: &mut Vec<Action>) {
+fn show_header(
+    ui: &mut Ui,
+    sorting: &Sorting,
+    has_two_monitors: bool,
+    is_slideshow_running: bool,
+    actions: &mut Vec<Action>,
+) {
     let strict = &sorting.session.strict;
 
     ui.add_space(4.0);
@@ -668,6 +713,12 @@ fn show_header(ui: &mut Ui, sorting: &Sorting, has_two_monitors: bool, actions: 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             if ui.button("Copy the best…").clicked() {
                 actions.push(Action::AskForCopies);
+            }
+            if cfg!(windows) && ui.button("Set as wallpaper…").clicked() {
+                actions.push(Action::AskForWallpaper);
+            }
+            if is_slideshow_running && ui.button("Stop slideshow").clicked() {
+                actions.push(Action::StopSlideshow);
             }
             if ui.button("Import an order…").clicked() {
                 actions.push(Action::AskForImport);
@@ -1235,6 +1286,55 @@ mod tests {
         assert!(sorting.dialog.is_none());
         assert_eq!(sorting.session.strict.placed(), ["c.png", "b.png", "a.png"]);
         harness.get_by_label_contains("Matched 3 images");
+    }
+
+    #[test]
+    fn the_best_images_become_a_slideshow() {
+        let (directory, mut harness) = open_app();
+        press(&mut harness, Key::Num2);
+
+        click(&mut harness, "Set as wallpaper…");
+        let Some(Dialog::Wallpaper(settings)) = &mut sorting_mut(harness.state_mut()).dialog else {
+            panic!("the dialog isn't open");
+        };
+        let chosen = Settings {
+            count: 2,
+            ranking: Ranking::Rating,
+            seconds: 30,
+            is_random: false,
+            takes_turns: true,
+        };
+        *settings = chosen;
+        let best = sorting(harness.state()).session.rated[..2].to_vec();
+        harness.step();
+        click(&mut harness, "Start");
+
+        let folder = dunce::canonicalize(directory.path()).unwrap();
+        let slideshow = harness.state().store.slideshow().unwrap().unwrap();
+        let shown: Vec<PathBuf> = slideshow
+            .deck
+            .iter()
+            .map(|image| dunce::canonicalize(image).unwrap())
+            .collect();
+        assert_eq!(shown, [folder.join(&best[0]), folder.join(&best[1])]);
+
+        assert_eq!(offered_settings(&mut harness), chosen);
+
+        click(&mut harness, "Stop slideshow");
+        assert_eq!(harness.state().store.running_slideshow().unwrap(), None);
+        assert!(harness.query_by_label("Stop slideshow").is_none());
+        assert_eq!(offered_settings(&mut harness), chosen);
+    }
+
+    /// What the wallpaper dialog starts out with.
+    fn offered_settings(harness: &mut Harness<App>) -> Settings {
+        click(harness, "Set as wallpaper…");
+        let Some(Dialog::Wallpaper(settings)) = sorting_mut(harness.state_mut()).dialog.take() else {
+            panic!("the dialog isn't open");
+        };
+        harness.step();
+
+        settings
     }
 
     fn click(harness: &mut Harness<App>, label: &str) {

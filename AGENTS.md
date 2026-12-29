@@ -37,6 +37,8 @@ egui redraws everything from the current state each frame, so there is nothing t
 - `images.rs`, `thumbnails.rs`: loading images on background threads.
 - `view.rs`: the zoom and pan both images share.
 - `monitors.rs`: which monitors can show a pair. Pure, so any setup can be tested.
+- `slideshow.rs`: which images go on the monitors next, as pure functions, and starting the tray application.
+- `tray.rs`, `wallpaper.rs`: the tray application that shows a slideshow, and its Windows calls.
 - `goal.rs`, `export.rs`: rating goals, and copying the best images.
 
 ## Things to know
@@ -50,12 +52,18 @@ egui redraws everything from the current state each frame, so there is nothing t
 - **Monitors** are counted from the left, not by the system's numbers. `Coverage::change_to` always
   leaves full screen before moving to another monitor, or Windows forgets the window's normal size.
   The window size isn't persisted for the same reason.
+- **The slideshow** is the same program started with `--slideshow`, as a process of its own, so that
+  no images stay loaded for it. The two only share the database: the tray application checks it every
+  second for a new slideshow or a stopped one. It replaces Windows' own slideshow, which is reported to
+  repeat some images and never show others in large folders.
+- **Wallpapers**: `SetWallpaper` returns before Windows has read the image, so it can't report a bad one.
+  Windows then goes back to the wallpaper before. Files too large for it get a smaller copy.
 - **Folder contents** are read when a folder is opened and again when the window gets focus.
 
 ## Data
 
-`%APPDATA%\Image Sorter\data\votes.sqlite`. `store.rs` creates missing tables on start. There are no
-migrations yet, so changing an existing table needs one.
+`%APPDATA%\Image Sorter\data\votes.sqlite`. `store.rs` creates missing tables on start. Changing an
+existing table needs a migration, like `add_slideshow_choices`.
 
 - `image_folders`: canonical `path` (compared case-insensitively on Windows) and `label`.
 - `image_folder_files`: its auto-increment id records discovery order. Rows of deleted files stay,
@@ -66,6 +74,9 @@ migrations yet, so changing an existing table needs one.
   never undone.
 - `imported_ranks`: the orders imported from other folders.
 - `goals`: a folder's rating goal. Progress is the number of its own votes minus `baseline`.
+- `slideshow`: the one slideshow, in a single row. It stays when stopped, so that the dialog can offer
+  the same settings again. `id` goes up with every start, and `next` is the position in the deck to continue from.
+- `slideshow_images`: its deck, in the order shown. Rewritten when a random one is reshuffled.
 
 ## Ranking algorithms (`src/ranking/`)
 
@@ -113,6 +124,7 @@ migrations yet, so changing an existing table needs one.
   characters that egui's own font lacks, so avoid symbols and emoji in labels.
 - It has no monitors either: set `app.monitors` to pretend. Real two-monitor behavior has to be tried
   on real monitors.
+- Starting a slideshow with `Store::in_memory()` launches nothing, so tests never touch the wallpaper.
 - Folder tests use real temporary directories (`tempfile`) and `Store::in_memory()`.
 
 ## Known limitations

@@ -83,6 +83,18 @@ you get a small celebration when you make it.
 
 Copy a folder's best images somewhere else, with their rank in front of the filename.
 
+### A slideshow of the best
+
+**Set as wallpaper…** shows a folder's best images as your desktop background, with a different one on
+each monitor. You choose how many, how long each one stays, and whether they come in order or at
+random. The monitors can change all at once or one at a time. Random is a shuffled deck, so every
+image has its turn before any comes back, however many there are.
+
+It keeps going when you close the app, and starts again with Windows. Its icon next to the clock can
+skip ahead, pause, or stop it, and turn off starting with Windows. The images aren't copied, so it
+passes over any you move or delete. (Only for files over 16 MB, which Windows can refuse, there's one
+smaller temporary copy per monitor.) Votes you cast later don't change it until you start it again.
+
 ## Keyboard shortcuts
 
 | Key | Action |
