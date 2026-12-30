@@ -51,11 +51,70 @@ where.
 
 ### Two rankings from the same votes
 
-- **Strict order** follows your answers one by one, and decides which pair to ask about next. It shows
-  which images have a place (green) and which are still waiting (amber).
-- **Rating order** is an estimate from all your answers together, so one odd answer that doesn't fit the
-  others hardly matters. It's the better one for picking your best images. Images without votes come
-  last.
+**Strict order** follows your answers one by one, and decides which pair to ask about next. It shows
+which images have a place (green) and which are still waiting (amber).
+
+<details>
+<summary>How the strict order is calculated</summary>
+
+It's a binary insertion sort, with you as the comparison:
+
+- Images are placed one at a time, in the order the app first saw them. Images added later come after
+  those, so they never disturb what's already placed.
+- Each one is compared with the middle image of the sorted list, then with the middle of the half that
+  remains, and so on until one spot is left. With *n* images placed, that takes at most
+  ⌈log₂(*n* + 1)⌉ questions.
+- Only your answers are saved, not the order. The order is worked out again from them after every
+  vote, which is why undo always works.
+
+The weakness is that no answer is ever questioned: after one mistaken loss, an image can't get above
+the one it lost to. So there's a second step for images that look stuck:
+
+- An image is checked if its last six or more answers were all the same, right after the opposite one. By
+  chance, six in a row happens about once in 64 times.
+- It's compared with the images 4, 16, 64, and so on places further along. It has to pass the first two to
+  move at all, and a binary search then finds its exact place.
+- New images are still compared with the list as it was before such moves. Otherwise, every move would
+  change the questions for later images, and you'd have to answer those again.
+
+</details>
+
+**Rating order** is an estimate from all your answers together, so one odd answer that doesn't fit the
+others hardly matters. It's the better one for picking your best images. Images without votes come last.
+
+<details>
+<summary>How the rating order is calculated</summary>
+
+It's a statistical model, related to the Bradley-Terry model for ranking by pairs. For every image, it keeps
+how likely each of 120 positions is, from the best (0) to the worst (1).
+
+It assumes that you're surer about big differences than small ones, and that you sometimes slip. The
+chance that you pick an image at position *a* over one at position *b* is:
+
+```
+0.03 + 0.94 / (1 + e^((a - b) / 0.05))
+```
+
+So two images 5% of the list apart are about a 72/28 choice, and even the clearest one goes the wrong
+way 3% of the time. The 0.05 comes from testing which value best predicted real votes that the model
+hadn't seen.
+
+1. The strict order is the first guess.
+2. Each image's likely positions are worked out again from all its answers, and from how likely each
+   position is for the images it was compared with.
+3. The positions are evened out, so that every part of the list holds equally many images.
+4. Steps 2 and 3 are repeated 60 times, moving halfway to the new result each time.
+5. Images are sorted by their average position.
+
+It doesn't matter in which order you voted. The calculation runs in the background, every 1 to 50 votes
+depending on how many there are, so the list can be a few votes behind.
+
+- **Keep refining ratings** picks the images most likely to be more than 10%, 5%, or 3% of the list away from
+  their place, with the largest errors weighing most. Each is compared with a nearby image it hasn't met.
+- **Place this again** asks ten questions, each near the middle of where the image can still be. After the
+  tenth, the model leaves out the image's older votes.
+
+</details>
 
 Click a thumbnail in either one to browse the images in that order, and drag the edge of the ranking
 to fit more of them side by side. Each order remembers which image you had open.
