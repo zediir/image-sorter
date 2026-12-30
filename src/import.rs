@@ -111,7 +111,7 @@ pub fn run(
 
     let source_order = match order {
         SourceOrder::Strict => source.strict.placed().to_vec(),
-        SourceOrder::Rating => transfer::rated(&source.files, source.votes()),
+        SourceOrder::Rating => transfer::rated(&source.estimate.ranked, source.votes()),
     };
 
     // A file can vanish between comparing and importing...

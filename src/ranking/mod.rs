@@ -1,7 +1,7 @@
 //! The two independent rankings computed from the same vote history: a strict, deterministic
-//! binary-insertion order (which also decides what to ask next) and an Elo rating order.
+//! binary-insertion order (which also decides what to ask next) and an estimate from all votes at once.
 
-pub mod elo;
+pub mod estimate;
 pub mod recheck;
 pub mod strict;
 pub mod transfer;

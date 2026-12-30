@@ -3,10 +3,12 @@
 use std::collections::HashSet;
 use std::error::Error;
 use std::path::{Path, PathBuf};
+use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crate::ranking::Vote;
+use crate::ranking::estimate::{Estimate, estimate};
 use crate::ranking::strict::StrictOrder;
 use crate::ranking::transfer::{self, Knowledge};
-use crate::ranking::{Vote, elo};
 use crate::store::{Folder, Store, list_images};
 
 pub type Pair = (String, String);
@@ -16,13 +18,15 @@ pub struct Session {
     /// Every image present, in discovery order.
     pub files: Vec<String>,
     pub strict: StrictOrder,
-    /// Files by rating, best first.
-    pub rated: Vec<String>,
+    /// The rating order. It can be a few votes behind, since it's calculated in the background.
+    pub estimate: Estimate,
     /// Files whose strict position is confirmed.
     pub placed: HashSet<String>,
     /// Once the strict order is complete, ask about the closest ratings instead.
     pub refining: bool,
-    pub refinement_pair: Option<Pair>,
+    /// What to ask while refining, next one first.
+    questions: Vec<Pair>,
+    calculation: Option<Receiver<Estimate>>,
     votes: Vec<Vote>,
     imported_orders: Vec<Vec<String>>,
 }
@@ -35,16 +39,18 @@ impl Session {
 
         let mut session = Session {
             strict: order(&files, &votes, &imported_orders),
+            estimate: Estimate::default(),
             folder,
             files,
-            rated: Vec::new(),
             placed: HashSet::new(),
             refining: false,
-            refinement_pair: None,
+            questions: Vec::new(),
+            calculation: None,
             votes,
             imported_orders,
         };
         session.recalculate();
+        session.adopt(estimate(&session.files, &session.votes, session.strict.placed()));
 
         Ok(session)
     }
@@ -53,8 +59,16 @@ impl Session {
     pub fn pair(&self) -> Option<&Pair> {
         match &self.strict.pending {
             Some(pair) => Some(pair),
-            None if self.refining => self.refinement_pair.as_ref(),
+            None if self.refining => self.refinement_pair(),
             None => None,
+        }
+    }
+
+    /// What refining would ask now, once every image is placed.
+    pub fn refinement_pair(&self) -> Option<&Pair> {
+        match self.strict.pending {
+            Some(_) => None,
+            None => self.questions.first(),
         }
     }
 
@@ -73,10 +87,14 @@ impl Session {
     }
 
     pub fn undo(&mut self, store: &Store) -> rusqlite::Result<bool> {
+        let last = self.votes.iter().rfind(|vote| !vote.is_imported).cloned();
         let undone = store.undo_last_vote(&self.folder)?;
 
         if undone {
             self.reload_votes(store)?;
+            if let Some(vote) = last {
+                self.questions.insert(0, (vote.filename1, vote.filename2));
+            }
         }
 
         Ok(undone)
@@ -88,6 +106,10 @@ impl Session {
         let Some((file1, file2)) = self.pair() else {
             return Vec::new();
         };
+        if self.strict.pending.is_none() {
+            // The questions are chosen well ahead, whatever the answers.
+            return self.questions.get(1).cloned().into_iter().collect();
+        }
 
         [true, false]
             .into_iter()
@@ -98,12 +120,59 @@ impl Session {
                     ..Vote::new(file1, file2, is_greater)
                 });
 
-                match &self.strict.pending {
-                    Some(_) => order(&self.files, &votes, &self.imported_orders).pending,
-                    None => elo::next_refinement_pair(&elo::ratings(&self.files, &votes), &votes),
-                }
+                order(&self.files, &votes, &self.imported_orders).pending
             })
             .collect()
+    }
+
+    /// Keeps the estimate up to date without holding up the voting. Returns whether it's working on it.
+    pub fn update_estimate(&mut self) -> bool {
+        match self.calculation.as_ref().map(Receiver::try_recv) {
+            Some(Ok(estimate)) => {
+                self.calculation = None;
+                self.adopt(estimate);
+            }
+            Some(Err(TryRecvError::Empty)) => return true,
+            Some(Err(TryRecvError::Disconnected)) | None => self.calculation = None,
+        }
+
+        // It takes longer with more votes, but each of them also matters less.
+        let enough = (1 + self.votes.len() / 300).min(50);
+        if self.votes.len().abs_diff(self.estimate.vote_count) < enough {
+            return false;
+        }
+
+        let (sender, receiver) = channel();
+        let (files, votes) = (self.files.clone(), self.votes.clone());
+        let placed = self.strict.placed().to_vec();
+        std::thread::spawn(move || sender.send(estimate(&files, &votes, &placed)));
+        self.calculation = Some(receiver);
+
+        true
+    }
+
+    /// The pair being asked stays, since the user is looking at it.
+    fn adopt(&mut self, estimate: Estimate) {
+        let current = self.pair().filter(|_| self.strict.pending.is_none()).cloned();
+
+        self.questions = current.into_iter().chain(estimate.questions.iter().cloned()).collect();
+        self.estimate = estimate;
+        self.drop_answered_questions();
+    }
+
+    fn drop_answered_questions(&mut self) {
+        let mut known: HashSet<(&str, &str)> = self
+            .votes
+            .iter()
+            .map(|vote| (vote.filename1.as_str(), vote.filename2.as_str()))
+            .collect();
+
+        let questions = std::mem::take(&mut self.questions);
+        self.questions = questions
+            .iter()
+            .filter(|(a, b)| !known.contains(&(b.as_str(), a.as_str())) && known.insert((a, b)))
+            .cloned()
+            .collect();
     }
 
     /// Picks up images added to or deleted from the folder since it was opened.
@@ -150,15 +219,9 @@ impl Session {
     }
 
     fn recalculate(&mut self) {
-        let ratings = elo::ratings(&self.files, &self.votes);
-
         self.strict = order(&self.files, &self.votes, &self.imported_orders);
         self.placed = self.strict.placed().iter().cloned().collect();
-        self.rated = elo::rank(&ratings);
-        self.refinement_pair = match self.strict.pending {
-            Some(_) => None,
-            None => elo::next_refinement_pair(&ratings, &self.votes),
-        };
+        self.drop_answered_questions();
     }
 }
 
@@ -192,6 +255,12 @@ mod tests {
         let (file1, file2) = session.pair().unwrap();
         let is_first_better = file1 > file2;
         session.choose(store, is_first_better).unwrap();
+    }
+
+    fn finish_estimate(session: &mut Session) {
+        while session.update_estimate() {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
     }
 
     #[test]
@@ -265,10 +334,35 @@ mod tests {
         while session.pair().is_some() {
             answer(&mut session, &mut store);
         }
-        assert!(session.refinement_pair.is_some());
+        finish_estimate(&mut session);
+        assert!(session.refinement_pair().is_some());
 
         session.refining = true;
 
-        assert_eq!(session.pair(), session.refinement_pair.as_ref());
+        assert_eq!(session.pair(), session.refinement_pair());
+    }
+
+    #[test]
+    fn a_new_estimate_does_not_replace_the_question_on_screen() {
+        let names: Vec<String> = (0..30).map(|index| format!("{index}.jpg")).collect();
+        let (_directory, mut store, mut session) = open(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        while session.pair().is_some() {
+            answer(&mut session, &mut store);
+        }
+        finish_estimate(&mut session);
+        session.refining = true;
+
+        let predicted = session.possible_next_pairs();
+        answer(&mut session, &mut store);
+        assert_eq!(session.pair(), predicted.first());
+
+        assert!(session.update_estimate());
+        finish_estimate(&mut session);
+        assert_eq!(session.estimate.vote_count, session.votes.len());
+        assert_eq!(session.pair(), predicted.first());
+
+        answer(&mut session, &mut store);
+        session.undo(&store).unwrap();
+        assert_eq!(session.pair(), predicted.first());
     }
 }

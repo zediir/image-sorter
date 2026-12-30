@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ranking::strict::{self, StrictOrder};
-use crate::ranking::{Vote, elo, recheck};
+use crate::ranking::{Vote, recheck};
 
 /// What one folder knows about its files.
 #[derive(Clone, Copy)]
@@ -48,16 +48,17 @@ pub fn sort(folder: Knowledge) -> StrictOrder {
 }
 
 /// The files a source's rating order says something about: those with at least one vote.
-pub fn rated(files: &[String], votes: &[Vote]) -> Vec<String> {
+pub fn rated(ranked: &[String], votes: &[Vote]) -> Vec<String> {
     let voted: HashSet<&str> = votes
         .iter()
         .flat_map(|vote| [vote.filename1.as_str(), vote.filename2.as_str()])
         .collect();
 
-    let mut ranked = elo::rank(&elo::ratings(files, votes));
-    ranked.retain(|file| voted.contains(file.as_str()));
-
     ranked
+        .iter()
+        .filter(|file| voted.contains(file.as_str()))
+        .cloned()
+        .collect()
 }
 
 /// Works out what `target` gains from `source`. `matches` maps source filenames to target
@@ -617,10 +618,10 @@ mod tests {
 
     #[test]
     fn only_files_with_votes_count_as_rated() {
-        let names = files(&["a.jpg", "b.jpg", "c.jpg"]);
+        let ranked = files(&["c.jpg", "b.jpg", "a.jpg"]);
 
         assert_eq!(
-            transfer::rated(&names, &[Vote::new("c.jpg", "a.jpg", true)]),
+            transfer::rated(&ranked, &[Vote::new("c.jpg", "a.jpg", true)]),
             files(&["c.jpg", "a.jpg"])
         );
     }

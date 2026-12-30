@@ -14,6 +14,7 @@ eframe = { version = "0.38", features = ["persistence"] }
 fast_image_resize = { version = "6", features = ["image"] }
 fastrand = "2"
 image = { version = "0.25", default-features = false, features = ["bmp", "gif", "ico", "jpeg", "png", "rayon", "webp"] }
+rayon = "1"
 rfd = "0.18"
 rusqlite = { version = "0.44", features = ["bundled"] }
 serde = { version = "1", features = ["derive"] }
@@ -31,6 +32,8 @@ windows = { version = "0.62", features = ["Win32_Foundation", "Win32_Graphics_Gd
 
 [profile.dev]
 debug = "line-tables-only"
+# Without it, estimating a large folder's rating order takes seconds.
+opt-level = 1
 
 # Decoding images is painfully slow without optimizations.
 [profile.dev.package."*"]

@@ -179,7 +179,7 @@ impl Store {
         Ok(ordered)
     }
 
-    /// In the order Elo replays them: imported votes first, then oldest first.
+    /// Imported votes first, then oldest first: the last one is what undo removes.
     pub fn votes(&self, folder: &Folder) -> Result<Vec<Vote>> {
         self.db
             .prepare(
@@ -215,8 +215,8 @@ impl Store {
             .collect())
     }
 
-    /// Deletes and re-creates rather than updating, so the newest decision has the highest id:
-    /// both the Elo replay and undo go by id.
+    /// Deletes and re-creates rather than updating, so the newest decision has the highest id,
+    /// which undo goes by.
     pub fn record_vote(&mut self, folder: &Folder, vote: &Vote) -> Result<()> {
         let transaction = self.db.transaction()?;
 

@@ -7,8 +7,8 @@ folder.
 Two independent rankings come from the same votes, and the UI toggles between them:
 - **Strict order** (`src/ranking/strict.rs`): exact and deterministic, built from direct
   comparisons by binary insertion. Drives which pair is asked next.
-- **Rating order** (`src/ranking/elo.rs`): Elo, replaying every vote. Tolerates contradictory votes
-  and always gives a complete ranking.
+- **Rating order** (`src/ranking/estimate.rs`): each image's most likely position, given all votes.
+  Tolerates contradictory votes and always gives a complete ranking.
 
 ## Commands
 
@@ -69,9 +69,8 @@ existing table needs a migration, like `add_rechecks`.
 - `image_folder_files`: its auto-increment id records discovery order. Rows of deleted files stay,
   and are filtered out.
 - `sort_orders`: the votes. `is_greater` means "filename1 is better". Unique per folder and direction.
-  `Store::record_vote` deletes and then inserts, so that a revised vote gets the newest id: Elo
-  replays in id order, and undo deletes the highest id. `is_imported` votes are replayed first and
-  never undone. `is_recheck` votes double-check a placement.
+  `Store::record_vote` deletes and then inserts, so that a revised vote gets the newest id: undo
+  deletes the highest one. `is_imported` votes are never undone. `is_recheck` votes double-check a placement.
 - `imported_ranks`: the orders imported from other folders.
 - `goals`: a folder's rating goal. Progress is the number of its own votes minus `baseline`.
 - `slideshow`: the one slideshow, in a single row. It stays when stopped, so that the dialog can offer
@@ -97,13 +96,14 @@ existing table needs a migration, like `add_rechecks`.
   insertion, and their files count as placed. Pivots still come from the **uncorrected** order, so a
   move never makes the user vote on later files again. Check votes have `is_recheck` set, and the
   insertion ignores them. Imported and implied answers never cause a check.
-- `elo::ratings` starts every file at 1500 and replays the votes (K = 32). Votes naming
-  missing files are skipped. `elo::rank` sorts by rating, descending, breaking ties on
-  filename.
-- `elo::next_refinement_pair` returns the adjacent-by-rank pair with the smallest rating gap
-  that hasn't been voted on directly in either direction. It keeps scanning past voted pairs
-  to find the true smallest remaining gap. It returns `None` once every neighbor pair has
-  been voted on.
+- `estimate::estimate` keeps, per file, how likely each of 120 positions is. It starts from the strict
+  order, then repeatedly works each file out from its votes and its opponents' likelihoods. `BLUR` and
+  `SLIP` describe how consistent the user is; `BLUR` was fitted to held-out votes of a real folder.
+  Much less consistent votes make `far_off` too optimistic. The order of the votes doesn't matter.
+- `Estimate::questions` pairs the files most likely to be far off with the nearest one they haven't met.
+  Each list is long enough to last until the next estimate.
+- `Session::update_estimate` recalculates on a background thread, every 1 to 50 votes depending on how
+  many there are, so the rating order can be a few votes behind. The pair on screen is never replaced.
 
 ## Importing an order from another folder
 

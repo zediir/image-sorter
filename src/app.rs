@@ -77,6 +77,8 @@ struct Sorting {
     celebration: Option<(usize, Instant)>,
     /// Scrolls the ranking to this position in the next frame.
     scroll_to: Option<usize>,
+    /// The image that was open in the ranking not shown now.
+    open_in_other_ranking: Option<String>,
 }
 
 /// What the image area shows.
@@ -91,7 +93,7 @@ pub enum Showing {
     Browse(usize),
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum Ranking {
     Strict,
     Rating,
@@ -102,7 +104,7 @@ impl Ranking {
     pub fn of(self, session: &Session) -> &[String] {
         match self {
             Ranking::Strict => &session.strict.sorted,
-            Ranking::Rating => &session.rated,
+            Ranking::Rating => &session.estimate.ranked,
         }
     }
 }
@@ -115,6 +117,7 @@ pub enum Action {
     Choose { is_first_better: bool },
     Undo,
     Refine(bool),
+    SwitchRanking(Ranking),
     Show(Showing),
     ToggleFlip,
     ToggleTwoMonitors,
@@ -140,6 +143,27 @@ pub enum Action {
 impl Sorting {
     fn ranked(&self) -> &[String] {
         self.ranking.of(&self.session)
+    }
+
+    /// While browsing, goes back to the image that was open in that order before.
+    fn switch_ranking(&mut self, ranking: Ranking) {
+        if ranking == self.ranking {
+            return;
+        }
+
+        let open = match self.showing {
+            Showing::Browse(position) => self.ranked().get(position).cloned(),
+            _ => None,
+        };
+        let before = std::mem::replace(&mut self.open_in_other_ranking, open);
+        self.ranking = ranking;
+
+        if let Showing::Browse(position) = self.showing {
+            match before.and_then(|file| self.ranked().iter().position(|ranked| *ranked == file)) {
+                Some(position) => self.showing = Showing::Browse(position),
+                None => self.scroll_to = Some(position),
+            }
+        }
     }
 
     /// The images needed now and, after them, the ones that could be needed next.
@@ -219,6 +243,10 @@ impl App {
         match &mut self.screen {
             Screen::Folders(folders) => show_folders(ui, folders, &mut actions),
             Screen::Sorting(sorting) => {
+                if sorting.session.update_estimate() {
+                    ui.ctx().request_repaint_after(Duration::from_millis(100));
+                }
+
                 match &mut sorting.dialog {
                     Some(dialog) => dialog.show(ui.ctx(), &sorting.session, &mut actions),
                     None => read_keys(ui, sorting.showing, &mut actions),
@@ -293,6 +321,7 @@ impl App {
                     goal,
                     celebration: None,
                     scroll_to: None,
+                    open_in_other_ranking: None,
                 }));
             }
             (_, Action::AddFolder(path)) => {
@@ -330,6 +359,7 @@ impl App {
                         sorting.session.undo(&self.store)?;
                     }
                     Action::Refine(refining) => sorting.session.refining = refining,
+                    Action::SwitchRanking(ranking) => sorting.switch_ranking(ranking),
                     Action::Show(showing) => sorting.showing = showing,
                     Action::ToggleFlip => {
                         sorting.showing = match sorting.showing {
@@ -677,6 +707,9 @@ fn show_header(
         if strict.is_recheck {
             ui.colored_label(AMBER, "Double-checking a placed image");
         }
+        if sorting.session.refining && sorting.session.refinement_pair().is_some() {
+            show_accuracy(ui, &sorting.session);
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let has_pair = sorting.session.pair().is_some();
@@ -734,8 +767,11 @@ fn show_header(
 fn show_ranking(ui: &mut Ui, sorting: &mut Sorting, thumbnails: &mut Images, actions: &mut Vec<Action>) {
     ui.add_space(4.0);
     ui.horizontal(|ui| {
-        ui.selectable_value(&mut sorting.ranking, Ranking::Strict, "Strict order");
-        ui.selectable_value(&mut sorting.ranking, Ranking::Rating, "Rating order");
+        for (ranking, label) in [(Ranking::Strict, "Strict order"), (Ranking::Rating, "Rating order")] {
+            if ui.selectable_label(sorting.ranking == ranking, label).clicked() {
+                actions.push(Action::SwitchRanking(ranking));
+            }
+        }
     });
     ui.horizontal(|ui| {
         ui.colored_label(GREEN, "Placed");
@@ -751,7 +787,8 @@ fn show_ranking(ui: &mut Ui, sorting: &mut Sorting, thumbnails: &mut Images, act
     let columns = ((width / THUMBNAIL_WIDTH) as usize).max(1);
     let cell = vec2((width - gap * (columns - 1) as f32) / columns as f32, THUMBNAIL_HEIGHT);
 
-    let mut scroll_area = ScrollArea::vertical().auto_shrink(false);
+    // Each order keeps its own scroll position.
+    let mut scroll_area = ScrollArea::vertical().id_salt(sorting.ranking).auto_shrink(false);
     if let Some(position) = scroll_to {
         let above = (position / columns) as f32 * (cell.y + gap);
         scroll_area = scroll_area.vertical_scroll_offset((above - (ui.available_height() - cell.y) / 2.0).max(0.0));
@@ -843,19 +880,36 @@ fn show_done(ui: &mut Ui, sorting: &Sorting, actions: &mut Vec<Action>) {
         });
         ui.add_space(12.0);
 
-        if session.refinement_pair.is_none() {
-            ui.weak("There are no close ratings left to compare.");
-        } else if primary_button(ui, "Keep refining ratings").clicked() {
-            actions.push(Action::Refine(true));
+        if session.refinement_pair().is_none() {
+            ui.weak("There is nothing useful left to compare.");
+        } else {
+            show_accuracy(ui, session);
+            ui.add_space(12.0);
+            if primary_button(ui, "Keep refining ratings").clicked() {
+                actions.push(Action::Refine(true));
+            }
         }
 
         if sorting.goal.is_some_and(|goal| !goal.reached) {
-            ui.weak(match session.refinement_pair {
+            ui.weak(match session.refinement_pair() {
                 Some(_) => "Keep refining to reach your goal.",
                 None => "Your goal is kept for when this folder gets more images.",
             });
         }
     });
+}
+
+/// How good the rating order is by now, so that the user knows when it's enough.
+fn show_accuracy(ui: &mut Ui, session: &Session) {
+    let far_off = session.estimate.far_off;
+    let text = format!("About {far_off} images may be far from their place");
+
+    let label = if far_off * 100 <= session.files.len() {
+        ui.colored_label(GREEN, format!("{text}: good enough to stop"))
+    } else {
+        ui.colored_label(AMBER, text)
+    };
+    label.on_hover_text("Images that are probably off by more than a tenth of the rating order.");
 }
 
 fn show_goal(ui: &mut Ui, sorting: &Sorting, actions: &mut Vec<Action>) {
@@ -1173,6 +1227,25 @@ mod tests {
     }
 
     #[test]
+    fn refining_shows_how_accurate_the_rating_order_is() {
+        let (_directory, mut harness) = open_app();
+        // b over a, then a over c: nobody compared b and c.
+        press(&mut harness, Key::Num1);
+        wait_for_images(&mut harness);
+        press(&mut harness, Key::Num2);
+        while sorting_mut(harness.state_mut()).session.update_estimate() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        harness.step();
+
+        click(&mut harness, "Keep refining ratings");
+
+        harness.get_by_label_contains("images may be far from their place");
+        let (file1, file2) = sorting(harness.state()).session.pair().cloned().unwrap();
+        assert!([&file1, &file2].contains(&&"b.png".to_owned()) && [&file1, &file2].contains(&&"c.png".to_owned()));
+    }
+
+    #[test]
     fn the_button_votes_for_the_image_above_it() {
         let (_directory, mut harness) = open_app();
         let (_, file2) = sorting(harness.state()).session.pair().cloned().unwrap();
@@ -1210,6 +1283,22 @@ mod tests {
         let sorting = sorting(harness.state());
         assert_eq!(sorting.showing, Showing::Browse(1));
         assert_eq!(sorting.session.strict.comparisons, 0);
+    }
+
+    #[test]
+    fn each_order_remembers_its_open_image() {
+        let (_directory, mut harness) = open_app();
+        click(&mut harness, "3. c.png");
+        assert_eq!(sorting(harness.state()).showing, Showing::Browse(2));
+
+        click(&mut harness, "Rating order");
+        assert_eq!(sorting(harness.state()).showing, Showing::Browse(2));
+        click(&mut harness, "1. a.png");
+
+        click(&mut harness, "Strict order");
+        assert_eq!(sorting(harness.state()).showing, Showing::Browse(2));
+        click(&mut harness, "Rating order");
+        assert_eq!(sorting(harness.state()).showing, Showing::Browse(0));
     }
 
     #[test]
@@ -1295,6 +1384,9 @@ mod tests {
     fn the_best_images_become_a_slideshow() {
         let (directory, mut harness) = open_app();
         press(&mut harness, Key::Num2);
+        while sorting_mut(harness.state_mut()).session.update_estimate() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
 
         click(&mut harness, "Set as wallpaper…");
         let Some(Dialog::Wallpaper(settings)) = &mut sorting_mut(harness.state_mut()).dialog else {
@@ -1308,7 +1400,7 @@ mod tests {
             takes_turns: true,
         };
         *settings = chosen;
-        let best = sorting(harness.state()).session.rated[..2].to_vec();
+        let best = sorting(harness.state()).session.estimate.ranked[..2].to_vec();
         harness.step();
         click(&mut harness, "Start");
 

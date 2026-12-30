@@ -55,12 +55,14 @@ where.
   confirmed position (green) and which are still waiting (amber). An image that loses one comparison
   and then wins all the others may be stuck too low, so the app double-checks it against a few
   images further up, and moves it if it wins. The same goes for images that may be too high.
-- **Rating order** is an Elo rating, like in chess. It ranks every image from the first vote on,
-  and copes with the odd contradictory answer.
+- **Rating order** is an estimate from all your answers together. It ranks an image from its
+  first vote on, and one odd answer that doesn't fit the others hardly matters. Images without votes
+  come last.
 
 Click a thumbnail in either one to browse the images in that order, and drag the edge of the ranking
-to fit more of them side by side. Once everything is placed, **Keep refining ratings** offers the
-closest-rated pairs you haven't compared yet.
+to fit more of them side by side. Each order remembers which image you had open. Once everything is
+placed, **Keep refining ratings** asks about the images that may be furthest from their place, and
+shows about how many of those are left.
 
 ### Reuse an order
 

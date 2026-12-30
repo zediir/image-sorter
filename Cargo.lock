@@ -1900,6 +1900,7 @@ dependencies = [
  "fast_image_resize",
  "fastrand",
  "image",
+ "rayon",
  "rfd",
  "rusqlite",
  "serde",
