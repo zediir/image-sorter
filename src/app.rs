@@ -80,6 +80,8 @@ struct Sorting {
     scroll_to: Option<usize>,
     /// The image that was open in the ranking not shown now.
     open_in_other_ranking: Option<String>,
+    /// Where the image being placed again was in the rating order when that began.
+    placing_from: Option<usize>,
 }
 
 /// What the image area shows.
@@ -329,6 +331,7 @@ impl App {
                     celebration: None,
                     scroll_to: None,
                     open_in_other_ranking: None,
+                    placing_from: None,
                 }));
             }
             (_, Action::AddFolder(path)) => {
@@ -361,11 +364,10 @@ impl App {
                             }
                         }
                         let placing = sorting.session.placing().map(|(file, _)| file.to_owned());
-                        let from = placing.as_ref().and_then(|file| sorting.rating_of(file));
                         sorting.session.choose(&mut self.store, is_first_better)?;
 
                         if let Some(file) = placing.filter(|_| sorting.session.placing().is_none())
-                            && let (Some(from), Some(to)) = (from, sorting.rating_of(&file))
+                            && let (Some(from), Some(to)) = (sorting.placing_from, sorting.rating_of(&file))
                         {
                             sorting.switch_ranking(Ranking::Rating);
                             sorting.showing = Showing::Browse(to);
@@ -386,6 +388,7 @@ impl App {
                     Action::Refine(refining) => sorting.session.refining = refining,
                     Action::SwitchRanking(ranking) => sorting.switch_ranking(ranking),
                     Action::PlaceAgain(file) => {
+                        sorting.placing_from = sorting.rating_of(&file);
                         sorting.session.place_again(&file);
                         sorting.showing = Showing::SideBySide;
                     }
@@ -675,19 +678,25 @@ fn show_comparison(ui: &mut Ui, sorting: &mut Sorting, images: &mut Images, acti
                 images,
                 |ui| {
                     ui.label(caption);
-                    if ui.button("Back to comparing (Esc)").clicked() {
-                        actions.push(Action::Back);
-                    }
-                    let place_again = ui.add_enabled(can_place_again, Button::new("Place this again"));
-                    if place_again
-                        .on_hover_text(format!(
-                            "For an image that's in the wrong place: {QUESTIONS} new questions replace its old votes in \
-                             the rating order."
-                        ))
-                        .clicked()
-                    {
-                        actions.push(Action::PlaceAgain(file.clone()));
-                    }
+                    ui.columns(2, |halves| {
+                        halves[0].with_layout(Layout::right_to_left(Align::Min), |ui| {
+                            if ui.button("Back to comparing (Esc)").clicked() {
+                                actions.push(Action::Back);
+                            }
+                        });
+                        halves[1].with_layout(Layout::left_to_right(Align::Min), |ui| {
+                            let place_again = ui.add_enabled(can_place_again, Button::new("Place this again"));
+                            if place_again
+                                .on_hover_text(format!(
+                                    "For an image that's in the wrong place: {QUESTIONS} new questions replace its \
+                                     old votes in the rating order."
+                                ))
+                                .clicked()
+                            {
+                                actions.push(Action::PlaceAgain(file.clone()));
+                            }
+                        });
+                    });
                 },
             );
             return;
@@ -1364,7 +1373,9 @@ mod tests {
             .find(|file| open.session.can_place_again(file))
             .cloned()
             .expect("some image has met few enough others");
-        open.showing = Showing::Browse(open.ranked().iter().position(|ranked| *ranked == file).unwrap());
+        let from = open.rating_of(&file).unwrap();
+        open.ranking = Ranking::Rating;
+        open.showing = Showing::Browse(from);
         harness.step();
 
         click(&mut harness, "Place this again");
@@ -1374,7 +1385,7 @@ mod tests {
             press(&mut harness, Key::Num1);
         }
 
-        harness.get_by_label_contains("Placed again in the rating order");
+        harness.get_by_label_contains(&format!("Placed again in the rating order: from {} to", from + 1));
         let sorting = sorting(harness.state());
         assert_eq!(sorting.showing, Showing::Browse(sorting.rating_of(&file).unwrap()));
     }
