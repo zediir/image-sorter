@@ -31,7 +31,7 @@ To build it yourself instead, see [Development](#development).
 
 Press `1` or `2` to choose, and the next pair is already there: both possible next pairs are loaded
 while you decide. New images are placed by binary search, so each one takes only a handful of
-questions: about 60 in total for 20 images, and at most 10 for one more image in a folder of 1,000.
+questions: about 60 in total for 20 images, and usually 10 for one more image in a folder of 1,000.
 Stop whenever you like and carry on later, and take back a mistake with `Backspace`.
 
 ### A closer look
@@ -51,21 +51,34 @@ where.
 
 ### Two rankings from the same votes
 
-- **Strict order** is exact. It's built only from your answers, and it shows which images have a
-  confirmed position (green) and which are still waiting (amber). An image that loses one comparison
-  and then wins all the others may be stuck too low, so the app double-checks it against a few
-  images further up, and moves it if it wins. The same goes for images that may be too high.
-- **Rating order** is an estimate from all your answers together. It ranks an image from its
-  first vote on, and one odd answer that doesn't fit the others hardly matters. Images without votes
-  come last.
+- **Strict order** follows your answers one by one, and decides which pair to ask about next. It shows
+  which images have a place (green) and which are still waiting (amber).
+- **Rating order** is an estimate from all your answers together, so one odd answer that doesn't fit the
+  others hardly matters. It's the better one for picking your best images. Images without votes come
+  last.
 
 Click a thumbnail in either one to browse the images in that order, and drag the edge of the ranking
-to fit more of them side by side. Each order remembers which image you had open. Once everything is
-placed, **Keep refining ratings** asks about the images that may be furthest from their place, and
-shows about how many of those are left.
+to fit more of them side by side. Each order remembers which image you had open.
 
-If an image is clearly in the wrong place, open it and click **Place this again**. Ten new questions then
-replace its old votes in the rating order.
+### Fixing mistakes
+
+Nobody answers hundreds of questions without contradicting themselves, so the app looks for images that
+ended up in the wrong place:
+
+- **While you sort**, an image that loses one comparison and then wins all the others may be stuck too
+  low. It's compared with a few images further up, and moves if it wins. The same goes for images
+  that may be too high.
+- **Once everything is placed**, **Keep refining ratings** asks about the images that may be furthest from
+  their place in the rating order. It shows about how many of those are left, and when it's good enough
+  to stop.
+
+![Refining: "About 5 images may be far from their place" above the next pair](docs/screenshots/refining.jpg)
+
+If you spot one yourself, open it from the ranking and click **Place this again**. Ten new questions then
+replace its old votes in the rating order, and you're shown where it went. The strict order stays as it
+is. This needs at least ten images that it hasn't been compared with yet.
+
+![The northern lights open at place 19 of 20, with a "Place this again" button below](docs/screenshots/place-again.jpg)
 
 ### Reuse an order
 
