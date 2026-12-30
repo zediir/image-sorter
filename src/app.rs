@@ -674,6 +674,9 @@ fn show_header(
             sorting.session.placed.len(),
             sorting.session.files.len()
         ));
+        if strict.is_recheck {
+            ui.colored_label(AMBER, "Double-checking a placed image");
+        }
 
         ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
             let has_pair = sorting.session.pair().is_some();

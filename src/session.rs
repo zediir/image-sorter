@@ -61,7 +61,11 @@ impl Session {
     /// Records which image of the current pair is better, and moves on to the next pair.
     pub fn choose(&mut self, store: &mut Store, is_first_better: bool) -> rusqlite::Result<()> {
         if let Some((file1, file2)) = self.pair().cloned() {
-            store.record_vote(&self.folder, &file1, &file2, is_first_better)?;
+            let vote = Vote {
+                is_recheck: self.strict.is_recheck,
+                ..Vote::new(file1, file2, is_first_better)
+            };
+            store.record_vote(&self.folder, &vote)?;
             self.reload_votes(store)?;
         }
 
@@ -89,7 +93,10 @@ impl Session {
             .into_iter()
             .filter_map(|is_greater| {
                 let mut votes = self.votes.clone();
-                votes.push(Vote::new(file1, file2, is_greater));
+                votes.push(Vote {
+                    is_recheck: self.strict.is_recheck,
+                    ..Vote::new(file1, file2, is_greater)
+                });
 
                 match &self.strict.pending {
                     Some(_) => order(&self.files, &votes, &self.imported_orders).pending,

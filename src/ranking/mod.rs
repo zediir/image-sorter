@@ -2,6 +2,7 @@
 //! binary-insertion order (which also decides what to ask next) and an Elo rating order.
 
 pub mod elo;
+pub mod recheck;
 pub mod strict;
 pub mod transfer;
 
@@ -13,6 +14,8 @@ pub struct Vote {
     pub is_greater: bool,
     /// Brought in from another folder rather than cast here, so it yields to votes cast here.
     pub is_imported: bool,
+    /// Cast to double-check a placement (see `recheck`), so it says nothing about the insertion.
+    pub is_recheck: bool,
 }
 
 impl Vote {
@@ -22,6 +25,7 @@ impl Vote {
             filename2: filename2.into(),
             is_greater,
             is_imported: false,
+            is_recheck: false,
         }
     }
 

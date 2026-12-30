@@ -52,7 +52,9 @@ where.
 ### Two rankings from the same votes
 
 - **Strict order** is exact. It's built only from your answers, and it shows which images have a
-  confirmed position (green) and which are still waiting (amber).
+  confirmed position (green) and which are still waiting (amber). An image that loses one comparison
+  and then wins all the others may be stuck too low, so the app double-checks it against a few
+  images further up, and moves it if it wins. The same goes for images that may be too high.
 - **Rating order** is an Elo rating, like in chess. It ranks every image from the first vote on,
   and copes with the odd contradictory answer.
 

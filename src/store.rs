@@ -39,6 +39,7 @@ const SCHEMA: &str = "
         filename2 varchar not null,
         is_greater tinyint(1) not null,
         is_imported tinyint(1) not null default 0,
+        is_recheck tinyint(1) not null default 0,
         created_at datetime null,
         updated_at datetime null,
         unique (image_folder_id, filename1, filename2)
@@ -103,6 +104,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(SCHEMA)?;
         add_slideshow_choices(&db)?;
+        add_rechecks(&db)?;
 
         Ok(Store { db })
     }
@@ -181,7 +183,7 @@ impl Store {
     pub fn votes(&self, folder: &Folder) -> Result<Vec<Vote>> {
         self.db
             .prepare(
-                "select filename1, filename2, is_greater, is_imported from sort_orders
+                "select filename1, filename2, is_greater, is_imported, is_recheck from sort_orders
                  where image_folder_id = ?1 order by is_imported desc, id",
             )?
             .query_map([folder.id], |row| {
@@ -190,6 +192,7 @@ impl Store {
                     filename2: row.get(1)?,
                     is_greater: row.get(2)?,
                     is_imported: row.get(3)?,
+                    is_recheck: row.get(4)?,
                 })
             })?
             .collect()
@@ -214,19 +217,19 @@ impl Store {
 
     /// Deletes and re-creates rather than updating, so the newest decision has the highest id:
     /// both the Elo replay and undo go by id.
-    pub fn record_vote(&mut self, folder: &Folder, file1: &str, file2: &str, is_greater: bool) -> Result<()> {
+    pub fn record_vote(&mut self, folder: &Folder, vote: &Vote) -> Result<()> {
         let transaction = self.db.transaction()?;
 
         transaction.execute(
             "delete from sort_orders where image_folder_id = ?1 and filename1 = ?2 and filename2 = ?3",
-            params![folder.id, file1, file2],
+            params![folder.id, vote.filename1, vote.filename2],
         )?;
         transaction.execute(
             &format!(
-                "insert into sort_orders (image_folder_id, filename1, filename2, is_greater, created_at, updated_at)
-                 values (?1, ?2, ?3, ?4, {NOW}, {NOW})"
+                "insert into sort_orders (image_folder_id, filename1, filename2, is_greater, is_recheck, created_at, updated_at)
+                 values (?1, ?2, ?3, ?4, ?5, {NOW}, {NOW})"
             ),
-            params![folder.id, file1, file2, is_greater],
+            params![folder.id, vote.filename1, vote.filename2, vote.is_greater, vote.is_recheck],
         )?;
 
         transaction.commit()
@@ -474,15 +477,7 @@ fn rewrite_discovery_order(db: &Connection, folder: &Folder, transfer: &Transfer
 
 /// Adds what the first slideshows didn't write down. How many images were chosen shows in the deck.
 fn add_slideshow_choices(db: &Connection) -> Result<()> {
-    let is_missing = |column: &str| -> Result<bool> {
-        let is_there = db
-            .prepare("select 1 from pragma_table_info('slideshow') where name = ?1")?
-            .exists([column])?;
-
-        Ok(!is_there)
-    };
-
-    if is_missing("image_count")? {
+    if is_missing(db, "slideshow", "image_count")? {
         db.execute_batch(
             "begin;
              alter table slideshow add column image_count integer not null default 50;
@@ -491,11 +486,28 @@ fn add_slideshow_choices(db: &Connection) -> Result<()> {
              commit;",
         )?;
     }
-    if is_missing("takes_turns")? {
+    if is_missing(db, "slideshow", "takes_turns")? {
         db.execute_batch("alter table slideshow add column takes_turns tinyint(1) not null default 0;")?;
     }
 
     Ok(())
+}
+
+/// Marks the votes that double-check a placement. There were none before.
+fn add_rechecks(db: &Connection) -> Result<()> {
+    if is_missing(db, "sort_orders", "is_recheck")? {
+        db.execute_batch("alter table sort_orders add column is_recheck tinyint(1) not null default 0;")?;
+    }
+
+    Ok(())
+}
+
+fn is_missing(db: &Connection, table: &str, column: &str) -> Result<bool> {
+    let is_there = db
+        .prepare("select 1 from pragma_table_info(?1) where name = ?2")?
+        .exists([table, column])?;
+
+    Ok(!is_there)
 }
 
 /// From a row that starts with `image_count, is_strict, seconds, is_random, takes_turns`.
@@ -569,6 +581,28 @@ mod tests {
 
     fn deck(names: &[&str]) -> Vec<PathBuf> {
         names.iter().map(PathBuf::from).collect()
+    }
+
+    #[test]
+    fn a_database_from_before_the_rechecks_keeps_its_votes() {
+        let db = Connection::open_in_memory().unwrap();
+        db.execute_batch(&SCHEMA.replace("is_recheck tinyint(1) not null default 0,", ""))
+            .unwrap();
+        db.execute_batch(
+            "insert into image_folders (id, path, label) values (1, 'a folder', 'a folder');
+             insert into sort_orders (image_folder_id, filename1, filename2, is_greater) values (1, 'a', 'b', 1);",
+        )
+        .unwrap();
+
+        let mut store = Store::prepare(db).unwrap();
+        let folder = store.folders().unwrap().remove(0);
+        let recheck = Vote {
+            is_recheck: true,
+            ..Vote::new("c", "a", false)
+        };
+        store.record_vote(&folder, &recheck).unwrap();
+
+        assert_eq!(store.votes(&folder).unwrap(), [Vote::new("a", "b", true), recheck]);
     }
 
     #[test]

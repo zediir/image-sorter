@@ -63,7 +63,7 @@ egui redraws everything from the current state each frame, so there is nothing t
 ## Data
 
 `%APPDATA%\Image Sorter\data\votes.sqlite`. `store.rs` creates missing tables on start. Changing an
-existing table needs a migration, like `add_slideshow_choices`.
+existing table needs a migration, like `add_rechecks`.
 
 - `image_folders`: canonical `path` (compared case-insensitively on Windows) and `label`.
 - `image_folder_files`: its auto-increment id records discovery order. Rows of deleted files stay,
@@ -71,7 +71,7 @@ existing table needs a migration, like `add_slideshow_choices`.
 - `sort_orders`: the votes. `is_greater` means "filename1 is better". Unique per folder and direction.
   `Store::record_vote` deletes and then inserts, so that a revised vote gets the newest id: Elo
   replays in id order, and undo deletes the highest id. `is_imported` votes are replayed first and
-  never undone.
+  never undone. `is_recheck` votes double-check a placement.
 - `imported_ranks`: the orders imported from other folders.
 - `goals`: a folder's rating goal. Progress is the number of its own votes minus `baseline`.
 - `slideshow`: the one slideshow, in a single row. It stays when stopped, so that the dialog can offer
@@ -91,6 +91,12 @@ existing table needs a migration, like `add_slideshow_choices`.
   plus `ceil(log2(size+1))` for each file not yet started (computed by integer doubling).
   `placed()` returns everything before the pending candidate, or everything once done. The
   first file counts as placed even with zero votes.
+- `recheck::correct` runs after every insertion pass. A file whose last 6 or more answers are the same,
+  right after the opposite one, may be stuck against that pivot. It's compared with files 4, 16, 64...
+  places beyond, and moves only if it passes the first two. Unanswered checks are asked before the next
+  insertion, and their files count as placed. Pivots still come from the **uncorrected** order, so a
+  move never makes the user vote on later files again. Check votes have `is_recheck` set, and the
+  insertion ignores them. Imported and implied answers never cause a check.
 - `elo::ratings` starts every file at 1500 and replays the votes (K = 32). Votes naming
   missing files are skipped. `elo::rank` sorts by rating, descending, breaking ties on
   filename.

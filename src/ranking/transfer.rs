@@ -6,7 +6,7 @@
 use std::collections::{HashMap, HashSet};
 
 use crate::ranking::strict::{self, StrictOrder};
-use crate::ranking::{Vote, elo};
+use crate::ranking::{Vote, elo, recheck};
 
 /// What one folder knows about its files.
 #[derive(Clone, Copy)]
@@ -40,9 +40,11 @@ pub fn sort(folder: Knowledge) -> StrictOrder {
 
     let mut answers = Answers::new(folder);
 
-    strict::sort_by(folder.files, |candidate, settled, mid| {
+    let insertions = strict::insert_all(folder.files, |candidate, settled, mid| {
         answers.is_better(candidate, settled, mid)
-    })
+    });
+
+    recheck::correct(folder.files, folder.votes, insertions)
 }
 
 /// The files a source's rating order says something about: those with at least one vote.
@@ -72,7 +74,7 @@ pub fn plan(
     let current = sort(target);
 
     // A lone first file is "placed" without anyone having voted, so it has no order to protect...
-    let kept_prefix = match current.placed_count() {
+    let kept_prefix = match current.placed {
         1 => 0,
         count => count,
     };
@@ -159,7 +161,7 @@ fn gap_votes(target: Knowledge, files: &[String], copied: &[Vote], reference: &[
         references: &references,
     });
 
-    strict::sort_by(files, |candidate, settled, mid| {
+    strict::insert_all(files, |candidate, settled, mid| {
         let answer = answers.is_better(candidate, settled, mid)?;
         let (file, pivot) = (&files[candidate], &files[settled[mid]]);
 
@@ -227,7 +229,7 @@ impl<'a> Answers<'a> {
         let index = indexes(folder.files);
         let mut opponents = vec![Vec::new(); folder.files.len()];
 
-        for vote in folder.votes.iter().filter(|vote| !vote.is_imported) {
+        for vote in folder.votes.iter().filter(|vote| !vote.is_imported && !vote.is_recheck) {
             if let (Some(&a), Some(&b)) = (index.get(vote.filename1.as_str()), index.get(vote.filename2.as_str())) {
                 opponents[a].push((b, vote.is_greater));
                 opponents[b].push((a, !vote.is_greater));
@@ -250,7 +252,7 @@ impl<'a> Answers<'a> {
 
         Self {
             files: folder.files,
-            own: strict::by_pair(folder.votes.iter().filter(|vote| !vote.is_imported)),
+            own: strict::by_pair(folder.votes.iter().filter(|vote| !vote.is_imported && !vote.is_recheck)),
             imported: strict::by_pair(folder.votes.iter().filter(|vote| vote.is_imported)),
             opponents,
             ranks,
@@ -560,7 +562,7 @@ mod tests {
         let target = numbered(0..130);
         let source = numbered(20..130);
         let mut existing = Vec::new();
-        while strict::sort(&target, &existing).placed_count() < 30 {
+        while strict::sort(&target, &existing).placed < 30 {
             answer(&target, &mut existing, &[], 1);
         }
         let mut source_votes = Vec::new();
