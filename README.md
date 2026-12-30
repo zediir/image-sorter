@@ -64,6 +64,9 @@ to fit more of them side by side. Each order remembers which image you had open.
 placed, **Keep refining ratings** asks about the images that may be furthest from their place, and
 shows about how many of those are left.
 
+If an image is clearly in the wrong place, open it and click **Place this again**. Ten new questions then
+replace its old votes in the rating order.
+
 ### Reuse an order
 
 Already sorted some of these images in another folder? Import that order instead of starting

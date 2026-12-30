@@ -17,6 +17,7 @@ use crate::goal::Goal;
 use crate::images::{self, Images};
 use crate::import::{self, Comparison, Outcome};
 use crate::monitors::{Coverage, Monitors, Spread};
+use crate::ranking::placement::QUESTIONS;
 use crate::session::Session;
 use crate::slideshow::{self, Settings};
 use crate::store::{Folder, Store};
@@ -118,6 +119,8 @@ pub enum Action {
     Undo,
     Refine(bool),
     SwitchRanking(Ranking),
+    PlaceAgain(String),
+    StopPlacing,
     Show(Showing),
     ToggleFlip,
     ToggleTwoMonitors,
@@ -143,6 +146,10 @@ pub enum Action {
 impl Sorting {
     fn ranked(&self) -> &[String] {
         self.ranking.of(&self.session)
+    }
+
+    fn rating_of(&self, file: &str) -> Option<usize> {
+        self.session.estimate.ranked.iter().position(|ranked| ranked == file)
     }
 
     /// While browsing, goes back to the image that was open in that order before.
@@ -353,13 +360,36 @@ impl App {
                                 return Ok(());
                             }
                         }
+                        let placing = sorting.session.placing().map(|(file, _)| file.to_owned());
+                        let from = placing.as_ref().and_then(|file| sorting.rating_of(file));
                         sorting.session.choose(&mut self.store, is_first_better)?;
+
+                        if let Some(file) = placing.filter(|_| sorting.session.placing().is_none())
+                            && let (Some(from), Some(to)) = (from, sorting.rating_of(&file))
+                        {
+                            sorting.switch_ranking(Ranking::Rating);
+                            sorting.showing = Showing::Browse(to);
+                            sorting.scroll_to = Some(to);
+                            self.is_full_screen = false;
+                            self.message = Some(Message {
+                                text: format!("Placed again in the rating order: from {} to {}.", from + 1, to + 1),
+                                is_error: false,
+                            });
+                        }
                     }
                     Action::Undo => {
                         sorting.session.undo(&self.store)?;
+                        if sorting.session.placing().is_some() && matches!(sorting.showing, Showing::Browse(_)) {
+                            sorting.showing = Showing::SideBySide;
+                        }
                     }
                     Action::Refine(refining) => sorting.session.refining = refining,
                     Action::SwitchRanking(ranking) => sorting.switch_ranking(ranking),
+                    Action::PlaceAgain(file) => {
+                        sorting.session.place_again(&file);
+                        sorting.showing = Showing::SideBySide;
+                    }
+                    Action::StopPlacing => sorting.session.stop_placing(),
                     Action::Show(showing) => sorting.showing = showing,
                     Action::ToggleFlip => {
                         sorting.showing = match sorting.showing {
@@ -635,6 +665,7 @@ fn show_comparison(ui: &mut Ui, sorting: &mut Sorting, images: &mut Images, acti
                 return;
             };
             let caption = format!("{} / {}   {file}", position + 1, sorting.ranked().len());
+            let can_place_again = sorting.session.can_place_again(&file);
 
             show_image(
                 ui,
@@ -646,6 +677,16 @@ fn show_comparison(ui: &mut Ui, sorting: &mut Sorting, images: &mut Images, acti
                     ui.label(caption);
                     if ui.button("Back to comparing (Esc)").clicked() {
                         actions.push(Action::Back);
+                    }
+                    let place_again = ui.add_enabled(can_place_again, Button::new("Place this again"));
+                    if place_again
+                        .on_hover_text(format!(
+                            "For an image that's in the wrong place: {QUESTIONS} new questions replace its old votes in \
+                             the rating order."
+                        ))
+                        .clicked()
+                    {
+                        actions.push(Action::PlaceAgain(file.clone()));
                     }
                 },
             );
@@ -704,10 +745,19 @@ fn show_header(
             sorting.session.placed.len(),
             sorting.session.files.len()
         ));
-        if strict.is_recheck {
+        if let Some((_, answered)) = sorting.session.placing() {
+            let question = answered + 1;
+            ui.colored_label(AMBER, format!("Placing again: question {question} of {QUESTIONS}"));
+            if ui.button("Stop").clicked() {
+                actions.push(Action::StopPlacing);
+            }
+        } else if strict.is_recheck {
             ui.colored_label(AMBER, "Double-checking a placed image");
         }
-        if sorting.session.refining && sorting.session.refinement_pair().is_some() {
+        if sorting.session.placing().is_none()
+            && sorting.session.refining
+            && sorting.session.refinement_pair().is_some()
+        {
             show_accuracy(ui, &sorting.session);
         }
 
@@ -1283,6 +1333,50 @@ mod tests {
         let sorting = sorting(harness.state());
         assert_eq!(sorting.showing, Showing::Browse(1));
         assert_eq!(sorting.session.strict.comparisons, 0);
+    }
+
+    #[test]
+    fn an_image_can_be_placed_again_while_browsing() {
+        let (directory, mut harness) = open_app();
+        for index in 0..12 {
+            std::fs::copy(
+                directory.path().join("a.png"),
+                directory.path().join(format!("d{index:02}.png")),
+            )
+            .unwrap();
+        }
+        let app = harness.state_mut();
+        let Screen::Sorting(open) = &mut app.screen else {
+            unreachable!()
+        };
+        open.session.rescan(&mut app.store).unwrap();
+        while let Some((file1, file2)) = open.session.pair().cloned() {
+            open.session.choose(&mut app.store, file1 < file2).unwrap();
+        }
+        while open.session.update_estimate() {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // The one with the fewest opponents so far.
+        let file = open
+            .session
+            .files
+            .iter()
+            .find(|file| open.session.can_place_again(file))
+            .cloned()
+            .expect("some image has met few enough others");
+        open.showing = Showing::Browse(open.ranked().iter().position(|ranked| *ranked == file).unwrap());
+        harness.step();
+
+        click(&mut harness, "Place this again");
+        for question in 1..=QUESTIONS {
+            harness.get_by_label(&format!("Placing again: question {question} of {QUESTIONS}"));
+            wait_for_images(&mut harness);
+            press(&mut harness, Key::Num1);
+        }
+
+        harness.get_by_label_contains("Placed again in the rating order");
+        let sorting = sorting(harness.state());
+        assert_eq!(sorting.showing, Showing::Browse(sorting.rating_of(&file).unwrap()));
     }
 
     #[test]

@@ -5,10 +5,10 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
-use crate::ranking::Vote;
 use crate::ranking::estimate::{Estimate, estimate};
 use crate::ranking::strict::StrictOrder;
 use crate::ranking::transfer::{self, Knowledge};
+use crate::ranking::{Vote, placement};
 use crate::store::{Folder, Store, list_images};
 
 pub type Pair = (String, String);
@@ -27,6 +27,8 @@ pub struct Session {
     /// What to ask while refining, next one first.
     questions: Vec<Pair>,
     calculation: Option<Receiver<Estimate>>,
+    /// While an image is being placed again: that image, and what to compare it with now.
+    placing: Option<Pair>,
     votes: Vec<Vote>,
     imported_orders: Vec<Vec<String>>,
 }
@@ -46,6 +48,7 @@ impl Session {
             refining: false,
             questions: Vec::new(),
             calculation: None,
+            placing: None,
             votes,
             imported_orders,
         };
@@ -57,6 +60,10 @@ impl Session {
 
     /// The two images to compare now, or `None` when there's nothing left to ask.
     pub fn pair(&self) -> Option<&Pair> {
+        if self.placing.is_some() {
+            return self.placing.as_ref();
+        }
+
         match &self.strict.pending {
             Some(pair) => Some(pair),
             None if self.refining => self.refinement_pair(),
@@ -75,15 +82,63 @@ impl Session {
     /// Records which image of the current pair is better, and moves on to the next pair.
     pub fn choose(&mut self, store: &mut Store, is_first_better: bool) -> rusqlite::Result<()> {
         if let Some((file1, file2)) = self.pair().cloned() {
-            let vote = Vote {
-                is_recheck: self.strict.is_recheck,
-                ..Vote::new(file1, file2, is_first_better)
-            };
+            let vote = self.vote(&file1, &file2, is_first_better);
             store.record_vote(&self.folder, &vote)?;
             self.reload_votes(store)?;
+            if vote.is_replacement {
+                self.continue_placing(&file1);
+            }
         }
 
         Ok(())
+    }
+
+    /// A vote on the current pair, marked with why it was asked.
+    fn vote(&self, file1: &str, file2: &str, is_greater: bool) -> Vote {
+        let is_replacement = self.placing.is_some();
+
+        Vote {
+            is_recheck: is_replacement || self.strict.is_recheck,
+            is_replacement,
+            ..Vote::new(file1, file2, is_greater)
+        }
+    }
+
+    /// The image being placed again, and how many of its questions are answered.
+    pub fn placing(&self) -> Option<(&str, usize)> {
+        let (file, _) = self.placing.as_ref()?;
+
+        Some((file, placement::answers(file, &self.votes).len()))
+    }
+
+    pub fn can_place_again(&self, file: &str) -> bool {
+        placement::is_possible(file, &self.ranked_with_votes(), &self.votes)
+    }
+
+    /// Asks about this image until its new place is known. Carries on if that was stopped before.
+    pub fn place_again(&mut self, file: &str) {
+        self.placing = placement::next_opponent(file, &self.ranked_with_votes(), &self.votes)
+            .map(|opponent| (file.to_owned(), opponent));
+    }
+
+    /// The answers so far are kept, as ordinary votes.
+    pub fn stop_placing(&mut self) {
+        self.placing = None;
+    }
+
+    fn continue_placing(&mut self, file: &str) {
+        if placement::answers(file, &self.votes).is_empty() {
+            self.placing = None;
+            // Done right away, since the user wants to see where it went.
+            self.calculation = None;
+            self.adopt(estimate(&self.files, &self.votes, self.strict.placed()));
+        } else {
+            self.place_again(file);
+        }
+    }
+
+    fn ranked_with_votes(&self) -> Vec<String> {
+        transfer::rated(&self.estimate.ranked, &self.votes)
     }
 
     pub fn undo(&mut self, store: &Store) -> rusqlite::Result<bool> {
@@ -92,8 +147,17 @@ impl Session {
 
         if undone {
             self.reload_votes(store)?;
-            if let Some(vote) = last {
-                self.questions.insert(0, (vote.filename1, vote.filename2));
+            match last {
+                Some(vote) if vote.is_replacement => {
+                    self.placing = Some((vote.filename1, vote.filename2));
+                    // One vote can bring back all the old ones, so don't wait for more.
+                    self.estimate.vote_count = 0;
+                }
+                Some(vote) => {
+                    self.placing = None;
+                    self.questions.insert(0, (vote.filename1, vote.filename2));
+                }
+                None => {}
             }
         }
 
@@ -106,6 +170,21 @@ impl Session {
         let Some((file1, file2)) = self.pair() else {
             return Vec::new();
         };
+        if self.placing.is_some() {
+            let ranked = self.ranked_with_votes();
+            let mut votes = self.votes.clone();
+            votes.push(self.vote(file1, file2, true));
+
+            return [true, false]
+                .into_iter()
+                .filter_map(|is_greater| {
+                    votes.last_mut()?.is_greater = is_greater;
+                    let opponent = placement::next_opponent(file1, &ranked, &votes)?;
+
+                    Some((file1.clone(), opponent))
+                })
+                .collect();
+        }
         if self.strict.pending.is_none() {
             // The questions are chosen well ahead, whatever the answers.
             return self.questions.get(1).cloned().into_iter().collect();
@@ -115,10 +194,7 @@ impl Session {
             .into_iter()
             .filter_map(|is_greater| {
                 let mut votes = self.votes.clone();
-                votes.push(Vote {
-                    is_recheck: self.strict.is_recheck,
-                    ..Vote::new(file1, file2, is_greater)
-                });
+                votes.push(self.vote(file1, file2, is_greater));
 
                 order(&self.files, &votes, &self.imported_orders).pending
             })
@@ -153,7 +229,7 @@ impl Session {
 
     /// The pair being asked stays, since the user is looking at it.
     fn adopt(&mut self, estimate: Estimate) {
-        let current = self.pair().filter(|_| self.strict.pending.is_none()).cloned();
+        let current = self.refinement_pair().filter(|_| self.refining).cloned();
 
         self.questions = current.into_iter().chain(estimate.questions.iter().cloned()).collect();
         self.estimate = estimate;
@@ -340,6 +416,47 @@ mod tests {
         session.refining = true;
 
         assert_eq!(session.pair(), session.refinement_pair());
+    }
+
+    #[test]
+    fn an_image_placed_again_moves_and_the_strict_order_stays() {
+        let names: Vec<String> = (10..70).map(|index| format!("{index}.jpg")).collect();
+        let (_directory, mut store, mut session) = open(&names.iter().map(String::as_str).collect::<Vec<_>>());
+        while session.pair().is_some() {
+            answer(&mut session, &mut store);
+        }
+        finish_estimate(&mut session);
+        let strict = session.strict.sorted.clone();
+        let rank = |session: &Session| {
+            session
+                .estimate
+                .ranked
+                .iter()
+                .position(|file| file == "12.jpg")
+                .unwrap()
+        };
+        assert!(rank(&session) > 45);
+
+        // The best image is 69.jpg, and the user now thinks 12.jpg is nearly as good.
+        assert!(session.can_place_again("12.jpg"));
+        session.place_again("12.jpg");
+        for answered in 0..placement::QUESTIONS {
+            assert_eq!(session.placing(), Some(("12.jpg", answered)));
+            let predicted = session.possible_next_pairs();
+            let (_, opponent) = session.pair().cloned().unwrap();
+            session.choose(&mut store, *opponent < *"65.jpg").unwrap();
+            assert!(session.placing.as_ref().is_none_or(|pair| predicted.contains(pair)));
+        }
+
+        assert_eq!(session.placing(), None);
+        assert!(rank(&session) < 15, "{}", rank(&session));
+        assert_eq!(session.strict.sorted, strict);
+        assert_eq!(session.strict.pending, None);
+
+        session.undo(&store).unwrap();
+        assert_eq!(session.placing(), Some(("12.jpg", placement::QUESTIONS - 1)));
+        finish_estimate(&mut session);
+        assert_eq!(session.estimate.vote_count, session.votes.len());
     }
 
     #[test]

@@ -9,10 +9,10 @@ use std::collections::{HashMap, HashSet};
 
 use rayon::prelude::*;
 
-use crate::ranking::Vote;
+use crate::ranking::{Vote, placement};
 
 /// The scale from best to worst, in steps.
-const STEPS: usize = 120;
+pub(super) const STEPS: usize = 120;
 
 /// How clear a difference has to be. Two files this far apart on the scale are a 73/27 choice. It's
 /// what predicted held-out votes of a real folder best.
@@ -37,13 +37,13 @@ const FAR: f32 = 0.10;
 /// How much each distance matters when choosing what to ask: the largest errors go first.
 const WEIGHTS: [(f32, f32); 3] = [(FAR, 9.0), (0.05, 3.0), (0.03, 1.0)];
 
-type Likelihoods = [f32; STEPS];
+pub(super) type Likelihoods = [f32; STEPS];
 
 #[derive(Clone, Debug, Default)]
 pub struct Estimate {
     /// Every file, best first. Those without votes come last, by name.
     pub ranked: Vec<String>,
-    /// What to ask next, most useful first. Never a pair that was voted on.
+    /// What to ask next, most useful first. Only votes that no longer count can be on the same pair.
     pub questions: Vec<(String, String)>,
     /// About how many files are more than a tenth of the list away from where they belong.
     pub far_off: usize,
@@ -57,7 +57,7 @@ pub fn estimate(files: &[String], votes: &[Vote], placed: &[String]) -> Estimate
     let index: HashMap<&str, usize> = files.iter().enumerate().map(|(at, file)| (file.as_str(), at)).collect();
     let mut opponents: Vec<Vec<(usize, bool)>> = vec![Vec::new(); files.len()];
 
-    for vote in votes {
+    for vote in placement::current(votes) {
         if let (Some(&a), Some(&b)) = (index.get(vote.filename1.as_str()), index.get(vote.filename2.as_str())) {
             opponents[a].push((b, vote.is_greater));
             opponents[b].push((a, !vote.is_greater));
@@ -117,8 +117,13 @@ pub fn estimate(files: &[String], votes: &[Vote], placed: &[String]) -> Estimate
     }
 }
 
-fn position(step: usize) -> f32 {
+pub(super) fn position(step: usize) -> f32 {
     (step as f32 + 0.5) / STEPS as f32
+}
+
+/// How likely a file at `own` is chosen over one at `opponent`.
+pub(super) fn chance(own: f32, opponent: f32) -> f32 {
+    SLIP + (1.0 - 2.0 * SLIP) / (1.0 + ((own - opponent) / BLUR).exp())
 }
 
 /// Likely near `expected`, but possible anywhere.
@@ -133,14 +138,9 @@ fn likelihoods(opponents: &[Vec<(usize, bool)>], mut current: Vec<Likelihoods>) 
     let voted: Vec<usize> = (0..opponents.len())
         .filter(|&file| !opponents[file].is_empty())
         .collect();
-    // By the opponent's position, then by the file's own: the chance that the file is chosen.
+    // By the opponent's position, then by the file's own.
     let chances: Vec<Likelihoods> = (0..STEPS)
-        .map(|opponent| {
-            std::array::from_fn(|own| {
-                let difference = (position(opponent) - position(own)) / BLUR;
-                SLIP + (1.0 - 2.0 * SLIP) / (1.0 + (-difference).exp())
-            })
-        })
+        .map(|opponent| std::array::from_fn(|own| chance(position(own), position(opponent))))
         .collect();
 
     for _ in 0..ROUNDS {

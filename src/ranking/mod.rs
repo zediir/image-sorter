@@ -2,6 +2,7 @@
 //! binary-insertion order (which also decides what to ask next) and an estimate from all votes at once.
 
 pub mod estimate;
+pub mod placement;
 pub mod recheck;
 pub mod strict;
 pub mod transfer;
@@ -16,6 +17,8 @@ pub struct Vote {
     pub is_imported: bool,
     /// Cast to double-check a placement (see `recheck`), so it says nothing about the insertion.
     pub is_recheck: bool,
+    /// Cast to place `filename1` again (see `placement`). Always a recheck too.
+    pub is_replacement: bool,
 }
 
 impl Vote {
@@ -26,6 +29,7 @@ impl Vote {
             is_greater,
             is_imported: false,
             is_recheck: false,
+            is_replacement: false,
         }
     }
 

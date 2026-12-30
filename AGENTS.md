@@ -63,7 +63,7 @@ egui redraws everything from the current state each frame, so there is nothing t
 ## Data
 
 `%APPDATA%\Image Sorter\data\votes.sqlite`. `store.rs` creates missing tables on start. Changing an
-existing table needs a migration, like `add_rechecks`.
+existing table needs a migration, like `add_vote_kinds`.
 
 - `image_folders`: canonical `path` (compared case-insensitively on Windows) and `label`.
 - `image_folder_files`: its auto-increment id records discovery order. Rows of deleted files stay,
@@ -71,6 +71,7 @@ existing table needs a migration, like `add_rechecks`.
 - `sort_orders`: the votes. `is_greater` means "filename1 is better". Unique per folder and direction.
   `Store::record_vote` deletes and then inserts, so that a revised vote gets the newest id: undo
   deletes the highest one. `is_imported` votes are never undone. `is_recheck` votes double-check a placement.
+  `is_replacement` votes place `filename1` again, and are always `is_recheck` too.
 - `imported_ranks`: the orders imported from other folders.
 - `goals`: a folder's rating goal. Progress is the number of its own votes minus `baseline`.
 - `slideshow`: the one slideshow, in a single row. It stays when stopped, so that the dialog can offer
@@ -102,6 +103,10 @@ existing table needs a migration, like `add_rechecks`.
   Much less consistent votes make `far_off` too optimistic. The order of the votes doesn't matter.
 - `Estimate::questions` pairs the files most likely to be far off with the nearest one they haven't met.
   Each list is long enough to last until the next estimate.
+- `placement` places one image again: 10 questions, each near the middle of where it can still be. Once a
+  round is finished, `placement::current` leaves out the image's older votes, and only the estimate uses
+  that. Nothing is deleted, since the strict order needs those votes. An unfinished round counts as
+  ordinary votes, and is continued the next time.
 - `Session::update_estimate` recalculates on a background thread, every 1 to 50 votes depending on how
   many there are, so the rating order can be a few votes behind. The pair on screen is never replaced.
 

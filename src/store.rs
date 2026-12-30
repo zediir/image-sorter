@@ -40,6 +40,7 @@ const SCHEMA: &str = "
         is_greater tinyint(1) not null,
         is_imported tinyint(1) not null default 0,
         is_recheck tinyint(1) not null default 0,
+        is_replacement tinyint(1) not null default 0,
         created_at datetime null,
         updated_at datetime null,
         unique (image_folder_id, filename1, filename2)
@@ -104,7 +105,7 @@ impl Store {
         db.pragma_update(None, "foreign_keys", true)?;
         db.execute_batch(SCHEMA)?;
         add_slideshow_choices(&db)?;
-        add_rechecks(&db)?;
+        add_vote_kinds(&db)?;
 
         Ok(Store { db })
     }
@@ -183,7 +184,7 @@ impl Store {
     pub fn votes(&self, folder: &Folder) -> Result<Vec<Vote>> {
         self.db
             .prepare(
-                "select filename1, filename2, is_greater, is_imported, is_recheck from sort_orders
+                "select filename1, filename2, is_greater, is_imported, is_recheck, is_replacement from sort_orders
                  where image_folder_id = ?1 order by is_imported desc, id",
             )?
             .query_map([folder.id], |row| {
@@ -193,6 +194,7 @@ impl Store {
                     is_greater: row.get(2)?,
                     is_imported: row.get(3)?,
                     is_recheck: row.get(4)?,
+                    is_replacement: row.get(5)?,
                 })
             })?
             .collect()
@@ -226,10 +228,18 @@ impl Store {
         )?;
         transaction.execute(
             &format!(
-                "insert into sort_orders (image_folder_id, filename1, filename2, is_greater, is_recheck, created_at, updated_at)
-                 values (?1, ?2, ?3, ?4, ?5, {NOW}, {NOW})"
+                "insert into sort_orders (image_folder_id, filename1, filename2, is_greater, is_recheck, is_replacement,
+                  created_at, updated_at)
+                 values (?1, ?2, ?3, ?4, ?5, ?6, {NOW}, {NOW})"
             ),
-            params![folder.id, vote.filename1, vote.filename2, vote.is_greater, vote.is_recheck],
+            params![
+                folder.id,
+                vote.filename1,
+                vote.filename2,
+                vote.is_greater,
+                vote.is_recheck,
+                vote.is_replacement
+            ],
         )?;
 
         transaction.commit()
@@ -493,10 +503,14 @@ fn add_slideshow_choices(db: &Connection) -> Result<()> {
     Ok(())
 }
 
-/// Marks the votes that double-check a placement. There were none before.
-fn add_rechecks(db: &Connection) -> Result<()> {
-    if is_missing(db, "sort_orders", "is_recheck")? {
-        db.execute_batch("alter table sort_orders add column is_recheck tinyint(1) not null default 0;")?;
+/// Marks the votes that double-check a placement, or place an image again. There were none before.
+fn add_vote_kinds(db: &Connection) -> Result<()> {
+    for column in ["is_recheck", "is_replacement"] {
+        if is_missing(db, "sort_orders", column)? {
+            db.execute_batch(&format!(
+                "alter table sort_orders add column {column} tinyint(1) not null default 0;"
+            ))?;
+        }
     }
 
     Ok(())
@@ -584,10 +598,12 @@ mod tests {
     }
 
     #[test]
-    fn a_database_from_before_the_rechecks_keeps_its_votes() {
+    fn a_database_from_before_the_kinds_of_votes_keeps_its_votes() {
         let db = Connection::open_in_memory().unwrap();
-        db.execute_batch(&SCHEMA.replace("is_recheck tinyint(1) not null default 0,", ""))
-            .unwrap();
+        let old_schema = SCHEMA
+            .replace("is_recheck tinyint(1) not null default 0,", "")
+            .replace("is_replacement tinyint(1) not null default 0,", "");
+        db.execute_batch(&old_schema).unwrap();
         db.execute_batch(
             "insert into image_folders (id, path, label) values (1, 'a folder', 'a folder');
              insert into sort_orders (image_folder_id, filename1, filename2, is_greater) values (1, 'a', 'b', 1);",
@@ -598,6 +614,7 @@ mod tests {
         let folder = store.folders().unwrap().remove(0);
         let recheck = Vote {
             is_recheck: true,
+            is_replacement: true,
             ..Vote::new("c", "a", false)
         };
         store.record_vote(&folder, &recheck).unwrap();
