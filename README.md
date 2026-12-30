@@ -54,8 +54,9 @@ where.
 **Strict order** follows your answers one by one, and decides which pair to ask about next. It shows
 which images have a place (green) and which are still waiting (amber).
 
+<table><tr><td>
 <details>
-<summary>How the strict order is calculated</summary>
+<summary>How the strict order is calculated</summary><br>
 
 It's a binary insertion sort, with you as the comparison:
 
@@ -78,12 +79,14 @@ the one it lost to. So there's a second step for images that look stuck:
   change the questions for later images, and you'd have to answer those again.
 
 </details>
+</td></tr></table>
 
 **Rating order** is an estimate from all your answers together, so one odd answer that doesn't fit the
 others hardly matters. It's the better one for picking your best images. Images without votes come last.
 
+<table><tr><td>
 <details>
-<summary>How the rating order is calculated</summary>
+<summary>How the rating order is calculated</summary><br>
 
 It's a statistical model, related to the Bradley-Terry model for ranking by pairs. For every image, it keeps
 how likely each of 120 positions is, from the best (0) to the worst (1).
@@ -115,6 +118,7 @@ depending on how many there are, so the list can be a few votes behind.
   tenth, the model leaves out the image's older votes.
 
 </details>
+</td></tr></table>
 
 Click a thumbnail in either one to browse the images in that order, and drag the edge of the ranking
 to fit more of them side by side. Each order remembers which image you had open.
