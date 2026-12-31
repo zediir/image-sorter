@@ -445,11 +445,14 @@ impl App {
                     }
 
                     Action::AskForGoal { is_change } => {
+                        let session = &sorting.session;
+                        let is_possible = |kind| kind == GoalKind::ToDo || session.can_have_total();
                         let (kind, target) = match sorting.goal {
-                            Some(goal) => (goal.kind, goal.target),
-                            None => {
-                                let votes = sorting.session.vote_count();
-                                (self.goal_kind, self.goal_kind.suggestions(votes)[0])
+                            Some(goal) if is_possible(goal.kind) => (goal.kind, goal.target),
+                            _ => {
+                                let kind = Some(self.goal_kind).filter(|kind| is_possible(*kind));
+                                let kind = kind.unwrap_or_default();
+                                (kind, session.suggested_goals(kind)[0])
                             }
                         };
                         sorting.dialog = Some(Dialog::Goal {
@@ -465,10 +468,13 @@ impl App {
                         is_change,
                     } => {
                         sorting.dialog = None;
-                        self.goal_kind = kind;
+                        // Without a choice, the one made before still counts.
+                        if sorting.session.can_have_total() {
+                            self.goal_kind = kind;
+                        }
                         sorting.goal = Some(match sorting.goal {
                             Some(goal) if is_change && goal.kind == kind => Goal { target, ..goal },
-                            _ => Goal::new(kind, target, sorting.session.vote_count()),
+                            _ => Goal::new(kind, target, sorting.session.count_for(kind)),
                         });
                         self.store.save_goal(&sorting.session.folder, sorting.goal)?;
                     }
@@ -572,7 +578,7 @@ impl App {
 
                 if let Some(goal) = &mut sorting.goal {
                     let before = *goal;
-                    if goal.update(sorting.session.vote_count()) {
+                    if goal.update(sorting.session.count_for(goal.kind)) {
                         sorting.celebration = Some((goal.target, Instant::now() + CELEBRATION));
                         sorting.goal = None;
                     }
@@ -984,10 +990,10 @@ fn show_done(ui: &mut Ui, sorting: &Sorting, actions: &mut Vec<Action>) {
             }
         }
 
-        if sorting.goal.is_some() {
+        if let Some(goal) = sorting.goal {
             ui.weak(match session.refinement_pair() {
-                Some(_) => "Keep refining to reach your goal.",
-                None => "Your goal is kept for when this folder gets more images.",
+                Some(_) if goal.kind == GoalKind::ToDo => "Keep refining to reach your goal.",
+                _ => "Your goal is kept for when this folder gets more images.",
             });
         }
     });
@@ -1014,10 +1020,10 @@ fn show_goal(ui: &mut Ui, sorting: &Sorting, actions: &mut Vec<Action>) {
         return;
     };
 
-    let votes = sorting.session.vote_count();
-    ui.label(format!("Goal: {} / {}", goal.done(votes), goal.target));
+    let count = sorting.session.count_for(goal.kind);
+    ui.label(format!("Goal: {} / {}", goal.done(count), goal.target));
     ui.add(
-        ProgressBar::new(goal.progress(votes))
+        ProgressBar::new(goal.progress(count))
             .desired_width(140.0)
             .desired_height(8.0)
             .fill(EMERALD),
@@ -1129,7 +1135,7 @@ fn show_full_screen(ui: &mut Ui, sorting: &mut Sorting, images: &mut Images) {
 
 fn goal_count(sorting: &Sorting) -> Option<String> {
     let goal = sorting.goal?;
-    let done = goal.done(sorting.session.vote_count());
+    let done = goal.done(sorting.session.count_for(goal.kind));
 
     Some(format!("{done} / {}", goal.target))
 }
@@ -1497,10 +1503,30 @@ mod tests {
         harness.get_by_label("Goal reached: 2 ratings!");
 
         click(&mut harness, "Set a goal…");
+        // Suggests what the comparisons bar will end at.
+        harness.get_by_label("2 of about 3 comparisons so far.");
         let Some(Dialog::Goal { kind, target, .. }) = &sorting(harness.state()).dialog else {
             panic!("the goal dialog didn't open");
         };
-        assert_eq!((*kind, *target), (GoalKind::Total, 100));
+        assert_eq!((*kind, *target), (GoalKind::Total, 3));
+    }
+
+    #[test]
+    fn a_total_is_not_offered_once_every_image_is_placed() {
+        let (_directory, mut harness) = open_app();
+        harness.state_mut().goal_kind = GoalKind::Total;
+        while sorting(harness.state()).session.can_have_total() {
+            press(&mut harness, Key::Num1);
+            wait_for_images(&mut harness);
+        }
+
+        click(&mut harness, "Set a goal…");
+        harness.step();
+        click(&mut harness, "Total ratings");
+        press(&mut harness, Key::Enter);
+
+        assert_eq!(sorting(harness.state()).goal.unwrap().kind, GoalKind::ToDo);
+        assert_eq!(harness.state().goal_kind, GoalKind::Total);
     }
 
     #[test]

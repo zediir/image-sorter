@@ -73,8 +73,9 @@ existing table needs a migration, like `add_vote_kinds`.
   deletes the highest one. `is_imported` votes are never undone. `is_recheck` votes double-check a placement.
   `is_replacement` votes place `filename1` again, and are always `is_recheck` too.
 - `imported_ranks`: the orders imported from other folders.
-- `goals`: a folder's rating goal. Progress is counted from `baseline`, the number of its
-  own votes when the goal was set, also for a total (`is_total`). The kind last chosen is remembered in eframe's storage.
+- `goals`: a folder's rating goal. It counts the folder's own votes, or for a total
+  (`is_total`) the strict order's comparisons, like the bar at the top. `baseline` is that count when the
+  goal was set. The kind last chosen is remembered in eframe's storage.
   The row is deleted once the goal is reached.
 - `slideshow`: the one slideshow, in a single row. It stays when stopped, so that the dialog can offer
   the same settings again. `id` goes up with every start, and `next` is the position in the deck to continue from.

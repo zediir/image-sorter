@@ -5,6 +5,7 @@ use std::error::Error;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{Receiver, TryRecvError, channel};
 
+use crate::goal::{self, GoalKind};
 use crate::ranking::estimate::{Estimate, estimate};
 use crate::ranking::strict::StrictOrder;
 use crate::ranking::transfer::{self, Knowledge};
@@ -270,7 +271,28 @@ impl Session {
         &self.votes
     }
 
-    /// The votes cast in this folder itself: what a goal counts.
+    /// What a goal of this kind counts. A total is the number in the comparisons bar, so that the two match.
+    pub fn count_for(&self, kind: GoalKind) -> usize {
+        match kind {
+            GoalKind::ToDo => self.vote_count(),
+            GoalKind::Total => self.strict.comparisons,
+        }
+    }
+
+    /// Once every image is placed, the comparisons bar stands still.
+    pub fn can_have_total(&self) -> bool {
+        self.strict.pending.is_some()
+    }
+
+    /// Goals to pick from. The first is the default.
+    pub fn suggested_goals(&self, kind: GoalKind) -> Vec<usize> {
+        match kind {
+            GoalKind::ToDo => vec![100, 50, 250, 500],
+            GoalKind::Total => goal::suggested_totals(self.strict.comparisons, self.strict.current_best_case),
+        }
+    }
+
+    /// The votes cast in this folder itself.
     pub fn vote_count(&self) -> usize {
         self.votes.iter().filter(|vote| !vote.is_imported).count()
     }

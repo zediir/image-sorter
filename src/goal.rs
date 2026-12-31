@@ -5,25 +5,19 @@ pub enum GoalKind {
     /// A number of ratings to do from now on.
     #[default]
     ToDo,
-    /// A number of ratings for the folder to have, with the ones already done.
+    /// A number for the comparisons bar to reach.
     Total,
 }
 
-impl GoalKind {
-    /// Goals to pick from, for a folder with this many votes. The first is the default.
-    pub fn suggestions(self, votes: usize) -> Vec<usize> {
-        match self {
-            GoalKind::ToDo => vec![100, 50, 250, 500],
-            GoalKind::Total => {
-                let mut totals: Vec<usize> = [100, 500, 1000, 5000]
-                    .iter()
-                    .map(|step| (votes / step + 1) * step)
-                    .collect();
-                totals.dedup();
-                totals
-            }
-        }
-    }
+/// Round numbers just ahead of `count`, but not beyond the `most` there will be.
+pub fn suggested_totals(count: usize, most: usize) -> Vec<usize> {
+    let mut totals: Vec<usize> = [100, 500, 1000, 5000]
+        .iter()
+        .map(|step| ((count / step + 1) * step).min(most))
+        .collect();
+    totals.dedup();
+
+    totals
 }
 
 /// Counted from the votes themselves, so undoing one takes it off again.
@@ -97,8 +91,9 @@ mod tests {
 
     #[test]
     fn suggested_totals_are_still_ahead() {
-        assert_eq!(GoalKind::Total.suggestions(12_340), [12_400, 12_500, 13_000, 15_000]);
-        assert_eq!(GoalKind::Total.suggestions(4_950), [5_000]);
+        assert_eq!(suggested_totals(12_340, 20_000), [12_400, 12_500, 13_000, 15_000]);
+        assert_eq!(suggested_totals(4_950, 20_000), [5_000]);
+        assert_eq!(suggested_totals(12_340, 12_700), [12_400, 12_500, 12_700]);
     }
 
     #[test]

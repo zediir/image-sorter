@@ -84,13 +84,16 @@ fn show_goal(
     wants_focus: &mut bool,
     actions: &mut Vec<Action>,
 ) {
-    let votes = session.vote_count();
+    let count = session.count_for(*kind);
 
     ui.heading(if is_change { "Change goal" } else { "Set a goal" });
     let old_kind = *kind;
     ui.horizontal(|ui| {
         ui.radio_value(kind, GoalKind::ToDo, "Ratings to do");
-        ui.radio_value(kind, GoalKind::Total, "Total ratings");
+        ui.add_enabled_ui(session.can_have_total(), |ui| {
+            ui.radio_value(kind, GoalKind::Total, "Total ratings")
+                .on_disabled_hover_text("Every image is placed, so there is no total to reach.");
+        });
     });
     ui.horizontal(|ui| {
         ui.label("Goal:");
@@ -101,7 +104,7 @@ fn show_goal(
             ui.memory_mut(|memory| memory.request_focus(field));
         }
         ui.add(DragValue::new(target).range(1..=1_000_000));
-        let mut suggestions = kind.suggestions(votes);
+        let mut suggestions = session.suggested_goals(*kind);
         suggestions.sort();
         for suggestion in suggestions {
             if ui.button(suggestion.to_string()).clicked() {
@@ -111,17 +114,18 @@ fn show_goal(
     });
 
     if *kind != old_kind {
-        *target = kind.suggestions(votes)[0];
+        *target = session.suggested_goals(*kind)[0];
         // Only for the next frame: in this one, the click takes the focus away from the field.
         *wants_focus = true;
         ui.ctx().request_repaint();
     }
 
     if *kind == GoalKind::Total {
-        ui.weak(format!("This folder has {votes} so far, not counting imported ones."));
+        let total = session.strict.current_best_case;
+        ui.weak(format!("{count} of about {total} comparisons so far."));
     }
 
-    let is_ahead = *kind == GoalKind::ToDo || *target > votes;
+    let is_ahead = *kind == GoalKind::ToDo || *target > count;
     let label = if is_change { "Save" } else { "Start" };
     let is_confirmed = ui.input(|input| input.key_pressed(Key::Enter));
 

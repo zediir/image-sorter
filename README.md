@@ -157,7 +157,8 @@ and your existing votes always win.
 
 ### Goals
 
-Set yourself a number of ratings to do, or a total for the folder to reach. Progress shows in every view, full screen included, and
+Set yourself a number of ratings to do, or, until every image is placed, a total
+for the comparisons bar to reach. Progress shows in every view, full screen included, and
 you get a small celebration when you make it. The goal is then cleared, ready for a new one.
 
 ![A "Goal reached: 25 ratings!" banner above the comparison](docs/screenshots/goal.jpg)
