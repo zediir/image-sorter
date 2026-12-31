@@ -7,7 +7,7 @@ use std::path::{Path, PathBuf};
 use rusqlite::{Connection, OptionalExtension, Result, Row, params};
 
 use crate::app::Ranking;
-use crate::goal::Goal;
+use crate::goal::{Goal, GoalKind};
 use crate::ranking::Vote;
 use crate::ranking::transfer::Transfer;
 use crate::slideshow::{Settings, Slideshow};
@@ -59,7 +59,7 @@ const SCHEMA: &str = "
         image_folder_id integer primary key not null references image_folders (id) on delete cascade,
         target integer not null,
         baseline integer not null,
-        reached tinyint(1) not null
+        is_total tinyint(1) not null default 0
     );
     create table if not exists slideshow (
         only_row integer primary key not null check (only_row = 1),
@@ -106,6 +106,8 @@ impl Store {
         db.execute_batch(SCHEMA)?;
         add_slideshow_choices(&db)?;
         add_vote_kinds(&db)?;
+        drop_reached_goals(&db)?;
+        add_goal_kinds(&db)?;
 
         Ok(Store { db })
     }
@@ -303,13 +305,13 @@ impl Store {
     pub fn goal(&self, folder: &Folder) -> Result<Option<Goal>> {
         self.db
             .query_row(
-                "select target, baseline, reached from goals where image_folder_id = ?1",
+                "select target, baseline, is_total from goals where image_folder_id = ?1",
                 [folder.id],
                 |row| {
                     Ok(Goal {
                         target: row.get::<_, i64>(0)? as usize,
                         baseline: row.get::<_, i64>(1)? as usize,
-                        reached: row.get(2)?,
+                        kind: if row.get(2)? { GoalKind::Total } else { GoalKind::ToDo },
                     })
                 },
             )
@@ -319,8 +321,13 @@ impl Store {
     pub fn save_goal(&self, folder: &Folder, goal: Option<Goal>) -> Result<()> {
         match goal {
             Some(goal) => self.db.execute(
-                "insert or replace into goals (image_folder_id, target, baseline, reached) values (?1, ?2, ?3, ?4)",
-                params![folder.id, goal.target as i64, goal.baseline as i64, goal.reached],
+                "insert or replace into goals (image_folder_id, target, baseline, is_total) values (?1, ?2, ?3, ?4)",
+                params![
+                    folder.id,
+                    goal.target as i64,
+                    goal.baseline as i64,
+                    goal.kind == GoalKind::Total
+                ],
             )?,
             None => self
                 .db
@@ -516,6 +523,23 @@ fn add_vote_kinds(db: &Connection) -> Result<()> {
     Ok(())
 }
 
+/// Goals used to stay after they were reached.
+fn drop_reached_goals(db: &Connection) -> Result<()> {
+    if !is_missing(db, "goals", "reached")? {
+        db.execute_batch("delete from goals where reached; alter table goals drop column reached;")?;
+    }
+
+    Ok(())
+}
+
+fn add_goal_kinds(db: &Connection) -> Result<()> {
+    if is_missing(db, "goals", "is_total")? {
+        db.execute_batch("alter table goals add column is_total tinyint(1) not null default 0;")?;
+    }
+
+    Ok(())
+}
+
 fn is_missing(db: &Connection, table: &str, column: &str) -> Result<bool> {
     let is_there = db
         .prepare("select 1 from pragma_table_info(?1) where name = ?2")?
@@ -620,6 +644,28 @@ mod tests {
         store.record_vote(&folder, &recheck).unwrap();
 
         assert_eq!(store.votes(&folder).unwrap(), [Vote::new("a", "b", true), recheck]);
+    }
+
+    #[test]
+    fn goals_reached_before_they_were_cleared_are_dropped() {
+        let db = Connection::open_in_memory().unwrap();
+        let old_schema = SCHEMA.replace("is_total tinyint(1) not null default 0", "reached tinyint(1) not null");
+        db.execute_batch(&old_schema).unwrap();
+        db.execute_batch(
+            "insert into image_folders (id, path, label) values (1, 'a', 'a'), (2, 'b', 'b');
+             insert into goals (image_folder_id, target, baseline, reached) values (1, 50, 0, 1), (2, 50, 7, 0);",
+        )
+        .unwrap();
+
+        let store = Store::prepare(db).unwrap();
+        let folders = store.folders().unwrap();
+
+        assert_eq!(store.goal(&folders[0]).unwrap(), None);
+        assert_eq!(store.goal(&folders[1]).unwrap(), Some(Goal::new(GoalKind::ToDo, 50, 7)));
+
+        let total = Goal::new(GoalKind::Total, 10, 3);
+        store.save_goal(&folders[0], Some(total)).unwrap();
+        assert_eq!(store.goal(&folders[0]).unwrap(), Some(total));
     }
 
     #[test]

@@ -6,6 +6,7 @@ use std::time::Duration;
 use eframe::egui::{ComboBox, Context, DragValue, Id, Key, Modal, ProgressBar, Ui};
 
 use crate::app::{AMBER, Action, Ranking, primary_button};
+use crate::goal::GoalKind;
 use crate::import::{Compared, Comparison, SourceOrder};
 use crate::session::Session;
 use crate::slideshow::{MAX_SECONDS, MIN_SECONDS, Settings};
@@ -13,9 +14,12 @@ use crate::store::Folder;
 
 pub enum Dialog {
     Goal {
+        kind: GoalKind,
         target: usize,
         /// Changing a goal keeps what's been done so far; a new one starts from zero.
         is_change: bool,
+        /// Puts the cursor in the field in the next frame.
+        wants_focus: bool,
     },
     Import(Import),
     CopyTop {
@@ -53,7 +57,12 @@ impl Dialog {
             ui.spacing_mut().item_spacing.y = 10.0;
 
             match self {
-                Dialog::Goal { target, is_change } => show_goal(ui, target, *is_change, actions),
+                Dialog::Goal {
+                    kind,
+                    target,
+                    is_change,
+                    wants_focus,
+                } => show_goal(ui, session, kind, target, *is_change, wants_focus, actions),
                 Dialog::Import(import) => import.show(ui, session, actions),
                 Dialog::CopyTop { count, ranking } => show_copy_top(ui, session, count, ranking, actions),
                 Dialog::Wallpaper(settings) => show_wallpaper(ui, session, settings, actions),
@@ -66,22 +75,58 @@ impl Dialog {
     }
 }
 
-fn show_goal(ui: &mut Ui, target: &mut usize, is_change: bool, actions: &mut Vec<Action>) {
+fn show_goal(
+    ui: &mut Ui,
+    session: &Session,
+    kind: &mut GoalKind,
+    target: &mut usize,
+    is_change: bool,
+    wants_focus: &mut bool,
+    actions: &mut Vec<Action>,
+) {
+    let votes = session.vote_count();
+
     ui.heading(if is_change { "Change goal" } else { "Set a goal" });
+    let old_kind = *kind;
     ui.horizontal(|ui| {
-        ui.label("Ratings to do:");
+        ui.radio_value(kind, GoalKind::ToDo, "Ratings to do");
+        ui.radio_value(kind, GoalKind::Total, "Total ratings");
+    });
+    ui.horizontal(|ui| {
+        ui.label("Goal:");
+        // A dialog's first frame only measures it, and is disabled.
+        if ui.is_enabled() && std::mem::take(wants_focus) {
+            // Before the field is drawn, or egui doesn't select the number for typing over it.
+            let field = ui.next_auto_id();
+            ui.memory_mut(|memory| memory.request_focus(field));
+        }
         ui.add(DragValue::new(target).range(1..=1_000_000));
-        for suggestion in [50, 100, 250, 500] {
+        let mut suggestions = kind.suggestions(votes);
+        suggestions.sort();
+        for suggestion in suggestions {
             if ui.button(suggestion.to_string()).clicked() {
                 *target = suggestion;
             }
         }
     });
 
+    if *kind != old_kind {
+        *target = kind.suggestions(votes)[0];
+        // Only for the next frame: in this one, the click takes the focus away from the field.
+        *wants_focus = true;
+        ui.ctx().request_repaint();
+    }
+
+    if *kind == GoalKind::Total {
+        ui.weak(format!("This folder has {votes} so far, not counting imported ones."));
+    }
+
+    let is_ahead = *kind == GoalKind::ToDo || *target > votes;
     let label = if is_change { "Save" } else { "Start" };
     let is_confirmed = ui.input(|input| input.key_pressed(Key::Enter));
 
-    show_buttons(ui, label, true, is_confirmed, actions, || Action::SetGoal {
+    show_buttons(ui, label, is_ahead, is_confirmed, actions, || Action::SetGoal {
+        kind: *kind,
         target: *target,
         is_change,
     });

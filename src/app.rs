@@ -13,7 +13,7 @@ use eframe::egui::{
 
 use crate::dialogs::{self, Dialog};
 use crate::export::copy_ranked;
-use crate::goal::Goal;
+use crate::goal::{Goal, GoalKind};
 use crate::images::{self, Images};
 use crate::import::{self, Comparison, Outcome};
 use crate::monitors::{Coverage, Monitors, Spread};
@@ -37,6 +37,7 @@ const THUMBNAIL_HEIGHT: f32 = 90.0;
 const CELEBRATION: Duration = Duration::from_secs(5);
 
 const FAVORITE_SPREAD: &str = "favorite_spread";
+const GOAL_KIND: &str = "goal_kind";
 
 pub struct App {
     store: Store,
@@ -51,6 +52,8 @@ pub struct App {
     spreads: Vec<Spread>,
     /// The way chosen last time, remembered between runs.
     favorite_spread: Option<Spread>,
+    /// The kind of goal last chosen, in any folder.
+    goal_kind: GoalKind,
     /// Shows only the images, on the whole monitor.
     is_full_screen: bool,
     /// The tray icon can stop it too, so this is read again when the window gets focus.
@@ -117,7 +120,9 @@ pub enum Action {
     OpenFolder(Folder),
     AddFolder(PathBuf),
     CloseFolder,
-    Choose { is_first_better: bool },
+    Choose {
+        is_first_better: bool,
+    },
     Undo,
     Refine(bool),
     SwitchRanking(Ranking),
@@ -131,14 +136,25 @@ pub enum Action {
     Step(isize),
     Back,
     Rescan,
-    AskForGoal { is_change: bool },
-    SetGoal { target: usize, is_change: bool },
+    AskForGoal {
+        is_change: bool,
+    },
+    SetGoal {
+        kind: GoalKind,
+        target: usize,
+        is_change: bool,
+    },
     ClearGoal,
     AskForImport,
     CompareWith(Folder),
-    Import { merge: bool },
+    Import {
+        merge: bool,
+    },
     AskForCopies,
-    ChooseCopyDestination { count: usize, ranking: Ranking },
+    ChooseCopyDestination {
+        count: usize,
+        ranking: Ranking,
+    },
     AskForWallpaper,
     StartSlideshow(Settings),
     StopSlideshow,
@@ -224,6 +240,9 @@ impl App {
             monitors: Monitors::default(),
             spreads: Vec::new(),
             favorite_spread: storage.and_then(|storage| eframe::get_value(storage, FAVORITE_SPREAD)),
+            goal_kind: storage
+                .and_then(|storage| eframe::get_value(storage, GOAL_KIND))
+                .unwrap_or_default(),
             is_full_screen: false,
         })
     }
@@ -426,16 +445,30 @@ impl App {
                     }
 
                     Action::AskForGoal { is_change } => {
+                        let (kind, target) = match sorting.goal {
+                            Some(goal) => (goal.kind, goal.target),
+                            None => {
+                                let votes = sorting.session.vote_count();
+                                (self.goal_kind, self.goal_kind.suggestions(votes)[0])
+                            }
+                        };
                         sorting.dialog = Some(Dialog::Goal {
-                            target: sorting.goal.map_or(100, |goal| goal.target),
+                            kind,
+                            target,
                             is_change,
+                            wants_focus: true,
                         });
                     }
-                    Action::SetGoal { target, is_change } => {
+                    Action::SetGoal {
+                        kind,
+                        target,
+                        is_change,
+                    } => {
                         sorting.dialog = None;
+                        self.goal_kind = kind;
                         sorting.goal = Some(match sorting.goal {
-                            Some(goal) if is_change => Goal { target, ..goal },
-                            _ => Goal::new(target, sorting.session.vote_count()),
+                            Some(goal) if is_change && goal.kind == kind => Goal { target, ..goal },
+                            _ => Goal::new(kind, target, sorting.session.vote_count()),
                         });
                         self.store.save_goal(&sorting.session.folder, sorting.goal)?;
                     }
@@ -541,8 +574,9 @@ impl App {
                     let before = *goal;
                     if goal.update(sorting.session.vote_count()) {
                         sorting.celebration = Some((goal.target, Instant::now() + CELEBRATION));
+                        sorting.goal = None;
                     }
-                    if *goal != before {
+                    if sorting.goal != Some(before) {
                         self.store.save_goal(&sorting.session.folder, sorting.goal)?;
                     }
                 }
@@ -584,6 +618,7 @@ impl eframe::App for App {
 
     fn save(&mut self, storage: &mut dyn eframe::Storage) {
         eframe::set_value(storage, FAVORITE_SPREAD, &self.favorite_spread);
+        eframe::set_value(storage, GOAL_KIND, &self.goal_kind);
     }
 }
 
@@ -949,7 +984,7 @@ fn show_done(ui: &mut Ui, sorting: &Sorting, actions: &mut Vec<Action>) {
             }
         }
 
-        if sorting.goal.is_some_and(|goal| !goal.reached) {
+        if sorting.goal.is_some() {
             ui.weak(match session.refinement_pair() {
                 Some(_) => "Keep refining to reach your goal.",
                 None => "Your goal is kept for when this folder gets more images.",
@@ -979,28 +1014,16 @@ fn show_goal(ui: &mut Ui, sorting: &Sorting, actions: &mut Vec<Action>) {
         return;
     };
 
-    let done = goal.done(sorting.session.vote_count());
-    let label = if goal.reached { "Goal reached" } else { "Goal" };
-
-    ui.label(format!("{label}: {done} / {}", goal.target));
+    let votes = sorting.session.vote_count();
+    ui.label(format!("Goal: {} / {}", goal.done(votes), goal.target));
     ui.add(
-        ProgressBar::new(done as f32 / goal.target as f32)
+        ProgressBar::new(goal.progress(votes))
             .desired_width(140.0)
             .desired_height(8.0)
             .fill(EMERALD),
     );
 
-    if goal.reached {
-        if ui.button(format!("Another {}", goal.target)).clicked() {
-            actions.push(Action::SetGoal {
-                target: goal.target,
-                is_change: false,
-            });
-        }
-        if ui.button("New goal…").clicked() {
-            actions.push(Action::AskForGoal { is_change: false });
-        }
-    } else if ui.button("Change…").clicked() {
+    if ui.button("Change…").clicked() {
         actions.push(Action::AskForGoal { is_change: true });
     }
     if ui.button("Clear").clicked() {
@@ -1107,9 +1130,8 @@ fn show_full_screen(ui: &mut Ui, sorting: &mut Sorting, images: &mut Images) {
 fn goal_count(sorting: &Sorting) -> Option<String> {
     let goal = sorting.goal?;
     let done = goal.done(sorting.session.vote_count());
-    let reached = if goal.reached { " · Goal reached" } else { "" };
 
-    Some(format!("{done} / {}{reached}", goal.target))
+    Some(format!("{done} / {}", goal.target))
 }
 
 /// Fills both monitors. This window takes one, and a second window the other.
@@ -1428,27 +1450,67 @@ mod tests {
     }
 
     #[test]
-    fn reaching_a_goal_is_celebrated_and_the_goal_is_kept() {
+    fn reaching_a_goal_is_celebrated_and_clears_it() {
         let (_directory, mut harness) = open_app();
         click(&mut harness, "Set a goal…");
-        let Some(Dialog::Goal { target, .. }) = &mut sorting_mut(harness.state_mut()).dialog else {
-            panic!("the goal dialog didn't open");
-        };
-        *target = 1;
+        harness.step();
 
-        // The dialog has the keyboard, so this must not vote...
+        // The field has the keyboard, so this replaces the suggested goal and must not vote...
+        harness.event(egui::Event::Text("1".to_owned()));
         press(&mut harness, Key::Num1);
         assert_eq!(sorting(harness.state()).session.strict.comparisons, 0);
 
-        click(&mut harness, "Start");
+        press(&mut harness, Key::Enter);
         harness.get_by_label("Goal: 0 / 1");
         press(&mut harness, Key::Num1);
 
         harness.get_by_label("Goal reached: 1 rating!");
-        harness.get_by_label("Goal reached: 1 / 1");
+        harness.get_by_label("Set a goal…");
         let app = harness.state();
-        let saved = app.store.goal(&sorting(app).session.folder).unwrap();
-        assert!(saved.unwrap().reached);
+        assert_eq!(app.store.goal(&sorting(app).session.folder).unwrap(), None);
+    }
+
+    #[test]
+    fn a_goal_can_be_a_total_and_the_kind_is_remembered() {
+        let (_directory, mut harness) = open_app();
+        press(&mut harness, Key::Num1);
+        wait_for_images(&mut harness);
+        click(&mut harness, "Set a goal…");
+        harness.step();
+        click(&mut harness, "Total ratings");
+        harness.step();
+
+        // Already done, so it can't be a goal...
+        harness.event(egui::Event::Text("1".to_owned()));
+        press(&mut harness, Key::Enter);
+        assert!(sorting(harness.state()).goal.is_none());
+
+        let Some(Dialog::Goal { target, .. }) = &mut sorting_mut(harness.state_mut()).dialog else {
+            panic!("the goal dialog closed");
+        };
+        assert_eq!(*target, 1);
+        *target = 2;
+        harness.step();
+        click(&mut harness, "Start");
+        harness.get_by_label("Goal: 1 / 2");
+        press(&mut harness, Key::Num1);
+        harness.get_by_label("Goal reached: 2 ratings!");
+
+        click(&mut harness, "Set a goal…");
+        let Some(Dialog::Goal { kind, target, .. }) = &sorting(harness.state()).dialog else {
+            panic!("the goal dialog didn't open");
+        };
+        assert_eq!((*kind, *target), (GoalKind::Total, 100));
+    }
+
+    #[test]
+    fn escape_closes_the_goal_dialog_while_its_field_is_active() {
+        let (_directory, mut harness) = open_app();
+        click(&mut harness, "Set a goal…");
+
+        press(&mut harness, Key::Escape);
+
+        assert!(sorting(harness.state()).dialog.is_none());
     }
 
     #[test]
