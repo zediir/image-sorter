@@ -97,7 +97,7 @@ pub enum Coverage {
 }
 
 impl Coverage {
-    pub fn change_to(self, new: Coverage) -> Vec<ViewportCommand> {
+    pub fn change_to(self, new: Coverage, is_maximized: bool) -> Vec<ViewportCommand> {
         let mut commands = Vec::new();
 
         if self == new {
@@ -111,6 +111,12 @@ impl Coverage {
         }
 
         match new {
+            // Windows leaves a maximized window on the monitor it covered. Maximizing it again puts it
+            // back on the one it came from.
+            Coverage::Window if is_maximized && matches!(self, Coverage::Monitor(_)) => {
+                commands.push(ViewportCommand::Maximized(false));
+                commands.push(ViewportCommand::Maximized(true));
+            }
             Coverage::Window => {}
             Coverage::CurrentMonitor => commands.push(ViewportCommand::Fullscreen(true)),
             Coverage::Monitor(number) => commands.push(ViewportCommand::SetMonitor(number)),
@@ -176,12 +182,32 @@ mod tests {
 
     #[test]
     fn moving_to_another_monitor_leaves_full_screen_in_between() {
-        let commands = Coverage::Monitor(0).change_to(Coverage::Monitor(1));
+        let commands = Coverage::Monitor(0).change_to(Coverage::Monitor(1), true);
 
         assert_eq!(
             commands,
             [ViewportCommand::Fullscreen(false), ViewportCommand::SetMonitor(1)]
         );
-        assert!(Coverage::Window.change_to(Coverage::Window).is_empty());
+        assert!(Coverage::Window.change_to(Coverage::Window, true).is_empty());
+    }
+
+    #[test]
+    fn a_maximized_window_is_maximized_again_after_covering_another_monitor() {
+        assert_eq!(
+            Coverage::Monitor(0).change_to(Coverage::Window, true),
+            [
+                ViewportCommand::Fullscreen(false),
+                ViewportCommand::Maximized(false),
+                ViewportCommand::Maximized(true)
+            ]
+        );
+        assert_eq!(
+            Coverage::Monitor(0).change_to(Coverage::Window, false),
+            [ViewportCommand::Fullscreen(false)]
+        );
+        assert_eq!(
+            Coverage::CurrentMonitor.change_to(Coverage::Window, true),
+            [ViewportCommand::Fullscreen(false)]
+        );
     }
 }

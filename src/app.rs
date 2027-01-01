@@ -606,7 +606,8 @@ impl App {
             self.images.want(&sorting.wanted());
         }
 
-        for command in old_coverage.change_to(self.coverage()) {
+        let is_maximized = context.input(|input| input.viewport().maximized == Some(true));
+        for command in old_coverage.change_to(self.coverage(), is_maximized) {
             context.send_viewport_cmd(command);
         }
 
